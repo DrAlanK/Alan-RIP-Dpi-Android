@@ -534,7 +534,7 @@ fun RoutingAndDnsSettingsSection(
         verticalArrangement = Arrangement.spacedBy(10.dp),
         modifier = Modifier
             .fillMaxWidth()
-            .alanGlassCard(cornerRadius = 18.dp)
+            .alanLiquidGlass(cornerRadius = 20.dp)
             .padding(14.dp)
     ) {
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(7.dp)) {
@@ -563,7 +563,7 @@ fun RoutingAndDnsSettingsSection(
         }
 
         AlanCustomSelectBox(
-            label = "بازه چک خودکار نشتی حافظه (Memory Guard)",
+            label = "بازه پاکسازی سبک کش و سوکت‌های مرده",
             selectedValue = settings.memoryAuditIntervalMin.toString(),
             options = listOf(
                 SelectOptionItem("10", "هر ۱۰ دقیقه"),
@@ -613,7 +613,7 @@ fun RoutingAndDnsSettingsSection(
         verticalArrangement = Arrangement.spacedBy(10.dp),
         modifier = Modifier
             .fillMaxWidth()
-            .alanGlassCard(cornerRadius = 18.dp)
+            .alanLiquidGlass(cornerRadius = 20.dp)
             .padding(14.dp)
     ) {
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(7.dp)) {

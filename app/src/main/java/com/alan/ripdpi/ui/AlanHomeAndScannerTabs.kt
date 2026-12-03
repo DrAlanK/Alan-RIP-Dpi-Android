@@ -29,6 +29,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.material.icons.outlined.PlaylistAdd
 import androidx.compose.material.icons.outlined.Add
+import androidx.compose.material.icons.outlined.NetworkPing
 import androidx.compose.material.icons.outlined.Apps
 import androidx.compose.material.icons.outlined.ArrowDownward
 import androidx.compose.material.icons.outlined.ArrowUpward
@@ -110,7 +111,8 @@ fun HomeTabScreen(
     onSetTunnelMode: (String) -> Unit = {},
     onOpenSplitTunnelDialog: () -> Unit = {},
     onOpenDohScanner: () -> Unit = {},
-    onReconnect: () -> Unit = onToggleConnection
+    onReconnect: () -> Unit = onToggleConnection,
+    onPingActiveTarget: () -> Unit = {}
 ) {
     val p = LocalAlanPalette.current
     var showAutoLocationSheet by remember { mutableStateOf(false) }
@@ -317,19 +319,31 @@ fun HomeTabScreen(
                         }
                     }
 
-                    Box(
-                        contentAlignment = Alignment.Center,
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
                         modifier = Modifier
                             .height(34.dp)
-                            .alanNeuInset(cornerRadius = 11.dp)
-                            .padding(horizontal = 12.dp)
+                            .alanLiquidGlass(
+                                highlighted = telemetry.pingMs > 0,
+                                cornerRadius = 11.dp,
+                                accentBorderColor = if (telemetry.pingMs in 1..300) p.emerald else p.accentGold
+                            )
+                            .alanSpringClickable { onPingActiveTarget() }
+                            .padding(horizontal = 9.dp)
                     ) {
+                        Icon(
+                            imageVector = Icons.Outlined.NetworkPing,
+                            contentDescription = "تست پینگ",
+                            tint = if (telemetry.pingMs in 1..300) p.emerald else p.accentGold,
+                            modifier = Modifier.size(14.dp)
+                        )
                         LtrContent {
                             Text(
-                                text = if (telemetry.isConnected) telemetry.uptimeLabel else "00:00:00",
-                                color = if (telemetry.isConnected) p.emerald else p.textPrimary,
+                                text = if (telemetry.pingMs > 0) "${telemetry.pingMs}ms" else "پینگ",
+                                color = if (telemetry.pingMs in 1..300) p.emerald else p.textPrimary,
                                 fontWeight = FontWeight.ExtraBold,
-                                fontSize = 13.sp
+                                fontSize = 10.5.sp
                             )
                         }
                     }
@@ -1090,6 +1104,7 @@ fun ScannerTabScreen(
     isTunnelConnected: Boolean = false,
     isTunnelConnecting: Boolean = false,
     activeVectorId: String = "",
+    activeProfileUid: String = "",
     activePingMs: Int = 0,
     forcedTargetIndex: Int?,
     forcedTargetIndices: List<Int> = emptyList(),
@@ -1520,7 +1535,45 @@ fun ScannerTabScreen(
                 .weight(1f)
         ) {
             itemsIndexed(items = scanRows, key = { idx, row -> "$idx-${row.targetIndex}-${row.itemId}" }) { _, row ->
-                val isThisConnected = isTunnelConnected && activeVectorId.equals(row.boundVector, ignoreCase = true)
+                val targetProf = profiles.getOrNull(row.targetIndex)
+                val matchesActiveProfile = when {
+                    activeProfileUid.isNotBlank() && targetProf != null -> targetProf.uid == activeProfileUid
+                    targetProf != null -> targetProf.isSelected
+                    else -> false
+                }
+                // Fix multi-checkmark bug: mark connected ONLY for the exact (config + vector) pair!
+                val isThisConnected = isTunnelConnected &&
+                    matchesActiveProfile &&
+                    activeVectorId.equals(row.boundVector, ignoreCase = true)
+
+                // Cleanly separate Config Name, Method Name, and DL/UL speeds so nothing is truncated or cryptic!
+                val cleanConfigName = remember(targetProf?.name, row.title) {
+                    val fromProf = targetProf?.name?.trim().orEmpty()
+                    if (fromProf.isNotBlank()) {
+                        fromProf
+                    } else {
+                        row.title.substringBefore(" [VEC-").substringBefore(" • VEC-").trim().ifBlank { row.itemId }
+                    }
+                }
+                val vecSpec = remember(vectors, row.boundVector) {
+                    vectors.firstOrNull { it.id.equals(row.boundVector, ignoreCase = true) }
+                }
+                val cleanMethodName = remember(vecSpec, row.boundVector) {
+                    val full = vecSpec?.name?.substringAfter("—")?.trim().orEmpty()
+                    if (full.isNotBlank()) "${row.boundVector} • $full" else row.boundVector.ifBlank { row.itemId }
+                }
+                val (dlKbpsVal, ulKbpsVal) = remember(row.downloadKbps, row.uploadKbps, row.detail) {
+                    val dlNum = row.downloadKbps.toDouble()
+                    val dlParsed: Double = if (dlNum > 0.0) dlNum else {
+                        Regex("""DL=([0-9.]+)""").find(row.detail)?.groupValues?.getOrNull(1)?.toDoubleOrNull() ?: 0.0
+                    }
+                    val ulNum = row.uploadKbps.toDouble()
+                    val ulParsed: Double = if (ulNum > 0.0) ulNum else {
+                        Regex("""UL=([0-9.]+)""").find(row.detail)?.groupValues?.getOrNull(1)?.toDoubleOrNull() ?: 0.0
+                    }
+                    dlParsed to ulParsed
+                }
+
                 Column(
                     verticalArrangement = Arrangement.spacedBy(7.dp),
                     modifier = Modifier
@@ -1529,53 +1582,146 @@ fun ScannerTabScreen(
                             if (isThisConnected || row.rank == 1) {
                                 Modifier.alanLiquidGlass(
                                     highlighted = true,
-                                    cornerRadius = 15.dp,
+                                    cornerRadius = 16.dp,
                                     accentBorderColor = if (isThisConnected) p.emerald else p.accentGold
                                 )
                             } else {
-                                Modifier.alanGlassCard(cornerRadius = 15.dp)
+                                Modifier.alanGlassCard(cornerRadius = 16.dp)
                             }
                         )
-                        .padding(horizontal = 12.dp, vertical = 9.dp)
+                        .padding(horizontal = 12.dp, vertical = 10.dp)
                 ) {
+                    // Row 1: Rank Badge + Full Readable Config Name + Ping Pill
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.SpaceBetween,
                         modifier = Modifier.fillMaxWidth()
                     ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = "#${row.rank}  ${row.title.ifBlank { row.itemId }}",
-                                color = when {
-                                    isThisConnected -> p.emerald
-                                    row.rank == 1 -> p.accentGold
-                                    else -> p.textPrimary
-                                },
-                                fontWeight = FontWeight.ExtraBold,
-                                fontSize = 12.sp,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                            if (row.detail.isNotBlank()) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(7.dp),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Box(
+                                contentAlignment = Alignment.Center,
+                                modifier = Modifier
+                                    .alanNeuInset(cornerRadius = 8.dp, accented = row.rank == 1 || isThisConnected)
+                                    .padding(horizontal = 7.dp, vertical = 3.dp)
+                            ) {
                                 LtrContent {
-                                    Text(text = row.detail, color = p.textMuted, fontSize = 9.5.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    Text(
+                                        text = "#${row.rank}",
+                                        color = if (isThisConnected) p.emerald else if (row.rank == 1) p.accentGold else p.textSecondary,
+                                        fontWeight = FontWeight.ExtraBold,
+                                        fontSize = 10.5.sp
+                                    )
                                 }
                             }
+                            LtrContent {
+                                Text(
+                                    text = cleanConfigName,
+                                    color = if (isThisConnected) p.emerald else p.textPrimary,
+                                    fontWeight = FontWeight.ExtraBold,
+                                    fontSize = 12.5.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
                         }
+
                         Spacer(Modifier.width(8.dp))
-                        LtrContent {
-                            Text(text = "${row.tunnelMs} ms", color = p.emerald, fontWeight = FontWeight.ExtraBold, fontSize = 12.5.sp)
+
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier
+                                .alanNeuInset(cornerRadius = 8.dp)
+                                .padding(horizontal = 8.dp, vertical = 3.dp)
+                        ) {
+                            LtrContent {
+                                Text(
+                                    text = "${row.tunnelMs} ms",
+                                    color = if (row.tunnelMs <= 400) p.emerald else p.accentGold,
+                                    fontWeight = FontWeight.ExtraBold,
+                                    fontSize = 11.5.sp
+                                )
+                            }
                         }
                     }
 
+                    // Row 2: Bypass Method Name (Full & Clear)
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text("متد عبوری:", color = p.textMuted, fontSize = 10.sp, fontWeight = FontWeight.SemiBold)
+                        LtrContent {
+                            Text(
+                                text = cleanMethodName,
+                                color = p.accentGold,
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 10.8.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+
+                    // Row 3: Mandatory Real Download & Upload Speed Chips
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(7.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            modifier = Modifier
+                                .weight(1f)
+                                .alanNeuInset(cornerRadius = 9.dp)
+                                .padding(horizontal = 9.dp, vertical = 5.dp)
+                        ) {
+                            Text("↓ دانلود", color = p.emerald, fontWeight = FontWeight.Bold, fontSize = 9.8.sp)
+                            LtrContent {
+                                Text(
+                                    text = if (dlKbpsVal > 0.0) String.format(Locale.US, "%.1f KB/s", dlKbpsVal) else "تاییدشده",
+                                    color = p.textPrimary,
+                                    fontWeight = FontWeight.ExtraBold,
+                                    fontSize = 10.sp
+                                )
+                            }
+                        }
+
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            modifier = Modifier
+                                .weight(1f)
+                                .alanNeuInset(cornerRadius = 9.dp)
+                                .padding(horizontal = 9.dp, vertical = 5.dp)
+                        ) {
+                            Text("↑ آپلود", color = p.accentGold, fontWeight = FontWeight.Bold, fontSize = 9.8.sp)
+                            LtrContent {
+                                Text(
+                                    text = if (ulKbpsVal > 0.0) String.format(Locale.US, "%.1f KB/s", ulKbpsVal) else "تاییدشده",
+                                    color = p.textPrimary,
+                                    fontWeight = FontWeight.ExtraBold,
+                                    fontSize = 10.sp
+                                )
+                            }
+                        }
+                    }
+
+                    // Row 4: Action Buttons with Spring Physics
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
                         Box(
                             contentAlignment = Alignment.Center,
                             modifier = Modifier
                                 .weight(1f)
-                                .height(34.dp)
+                                .height(35.dp)
                                 .alanNeuInset(cornerRadius = 10.dp)
-                                .clickable(enabled = !cardsLocked) { onApplyVectorSingle(row.itemId, row.targetIndex, row.endpoint) }
+                                .alanSpringClickable(enabled = !cardsLocked) {
+                                    onApplyVectorSingle(row.itemId, row.targetIndex, row.endpoint)
+                                }
                         ) {
                             Text("ثبت متد", color = if (cardsLocked) p.textMuted else p.textPrimary, fontWeight = FontWeight.Bold, fontSize = 11.sp)
                         }
@@ -1583,12 +1729,12 @@ fun ScannerTabScreen(
                             contentAlignment = Alignment.Center,
                             modifier = Modifier
                                 .weight(1.25f)
-                                .height(34.dp)
+                                .height(35.dp)
                                 .then(
                                     if (isThisConnected) Modifier.alanNeuInset(cornerRadius = 10.dp, accented = true)
-                                    else Modifier.alanGlassCard(highlighted = !cardsLocked, cornerRadius = 10.dp)
+                                    else Modifier.alanLiquidGlass(highlighted = !cardsLocked, cornerRadius = 10.dp)
                                 )
-                                .clickable(enabled = !cardsLocked) {
+                                .alanSpringClickable(enabled = !cardsLocked) {
                                     localConnectLock = true
                                     onApplyVectorAndConnect(row.itemId, row.targetIndex, row.endpoint)
                                 }

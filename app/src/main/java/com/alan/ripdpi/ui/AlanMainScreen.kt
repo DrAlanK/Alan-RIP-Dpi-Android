@@ -46,6 +46,18 @@ import androidx.compose.material.icons.outlined.Tune
 import androidx.compose.material.icons.outlined.UnfoldLess
 import androidx.compose.material.icons.outlined.UnfoldMore
 import androidx.compose.material3.Icon
+import android.content.Intent
+import android.net.Uri
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.spring
+import androidx.compose.material.icons.outlined.SystemUpdate
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.window.Dialog
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.collectAsState
@@ -115,14 +127,14 @@ fun AlanMainScreen(
     var freePosY by rememberSaveable { mutableFloatStateOf(-1f) }
     var isDraggingOrb by remember { mutableStateOf(false) }
 
-    val telemetry by controller.telemetry.collectAsState()
+    val telemetry by controller.telemetry.collectAsStateWithLifecycle()
     val connectionStages by controller.connectionStages.collectAsState()
     val liveVectorProbes by controller.liveVectorProbes.collectAsState()
     val profiles by controller.profiles.collectAsState()
-    val scanRows by controller.scanRows.collectAsState()
-    val scanState by controller.scanState.collectAsState()
+    val scanRows by controller.scanRows.collectAsStateWithLifecycle()
+    val scanState by controller.scanState.collectAsStateWithLifecycle()
     val subscriptions by controller.subscriptions.collectAsState()
-    val logs by controller.logs.collectAsState()
+    val logs by controller.logs.collectAsStateWithLifecycle()
     val isFindingBestMethod by controller.isFindingBestMethod.collectAsState()
     val autoMethodStatus by controller.autoMethodStatus.collectAsState()
     val cleanIpHits by controller.cleanIpHits.collectAsState()
@@ -132,7 +144,21 @@ fun AlanMainScreen(
     val dohServers by controller.dohServers.collectAsState()
     val dohScanState by controller.dohScanState.collectAsState()
     val installedApps by controller.installedApps.collectAsState()
-    val hardwareHealth by controller.hardwareHealth.collectAsState()
+    val hardwareHealth by controller.hardwareHealth.collectAsStateWithLifecycle()
+    val appUpdateInfo by controller.appUpdateInfo.collectAsStateWithLifecycle()
+    val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
+
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_START) controller.setAppForeground(true)
+            else if (event == Lifecycle.Event.ON_STOP) controller.setAppForeground(false)
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+        }
+    }
 
     val vectors = remember(controller) { controller.getVectors() }
 
@@ -392,7 +418,8 @@ fun AlanMainScreen(
                                 onSetTunnelMode = { mode -> controller.setTunnelOperationMode(mode) },
                                 onOpenSplitTunnelDialog = { showSplitTunnelDialog = true },
                                 onOpenDohScanner = { selectTab(3) },
-                                onReconnect = { controller.reconnectActiveTunnel() }
+                                onReconnect = { controller.reconnectActiveTunnel() },
+                                onPingActiveTarget = { controller.pingActiveTarget() }
                             )
                             1 -> ProfilesTabScreen(
                                 profiles = profiles,
@@ -470,6 +497,7 @@ fun AlanMainScreen(
                                 isTunnelConnected = telemetry.isConnected,
                                 isTunnelConnecting = telemetry.isConnecting,
                                 activeVectorId = telemetry.activeVectorId,
+                                activeProfileUid = telemetry.activeProfileUid,
                                 activePingMs = telemetry.pingMs,
                                 forcedTargetIndex = forcedScannerTarget,
                                 forcedTargetIndices = forcedScannerTargets,
@@ -581,7 +609,7 @@ fun AlanMainScreen(
                         // Collapsed State: iPhone-style Liquid Glass Orb (Snaps magnetically to top-bar corner cradle OR floats anywhere!)
                         AnimatedVisibility(
                             visible = !glassDockExpanded,
-                            enter = fadeIn(tween(150)) + scaleIn(tween(150), initialScale = 0.8f),
+                            enter = fadeIn(tween(140)) + scaleIn(spring(dampingRatio = Spring.DampingRatioMediumBouncy, stiffness = Spring.StiffnessMediumLow), initialScale = 0.72f),
                             exit = fadeOut(tween(110)) + scaleOut(tween(110), targetScale = 0.8f),
                             modifier = Modifier.absoluteOffset {
                                 IntOffset(curOrbX.roundToInt(), curOrbY.roundToInt())
@@ -651,7 +679,7 @@ fun AlanMainScreen(
                         // Expanded State: Detached Draggable & Height-Resizable Liquid Glass Sidebar
                         AnimatedVisibility(
                             visible = glassDockExpanded,
-                            enter = fadeIn(tween(170)) + scaleIn(tween(170), initialScale = 0.86f),
+                            enter = fadeIn(tween(150)) + scaleIn(spring(dampingRatio = Spring.DampingRatioLowBouncy, stiffness = Spring.StiffnessMediumLow), initialScale = 0.82f),
                             exit = fadeOut(tween(130)) + scaleOut(tween(130), targetScale = 0.86f),
                             modifier = Modifier.absoluteOffset {
                                 IntOffset(clampedDockX.roundToInt(), clampedDockY.roundToInt())
@@ -851,6 +879,93 @@ fun AlanMainScreen(
                         onResetPeaks = { controller.resetHardwarePeaks() },
                         onDismiss = { showHardwarePanel = false }
                     )
+                }
+
+                if (appUpdateInfo.available) {
+                    Dialog(onDismissRequest = { controller.dismissUpdatePopup() }) {
+                        CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
+                            Column(
+                                verticalArrangement = Arrangement.spacedBy(12.dp),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .alanLiquidGlass(highlighted = true, cornerRadius = 26.dp, accentBorderColor = p.emerald)
+                                    .padding(18.dp)
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        Icon(Icons.Outlined.SystemUpdate, null, tint = p.emerald, modifier = Modifier.size(22.dp))
+                                        Column {
+                                            Text("نسخه جدید منتشر شد!", color = p.emerald, fontWeight = FontWeight.ExtraBold, fontSize = 14.5.sp)
+                                            LtrContent {
+                                                Text(
+                                                    text = "Alan-RIP-Dpi ${appUpdateInfo.latestTag}",
+                                                    color = p.accentGold,
+                                                    fontWeight = FontWeight.Bold,
+                                                    fontSize = 11.5.sp
+                                                )
+                                            }
+                                        }
+                                    }
+                                    AlanNeuIconButton(Icons.Outlined.Close, p.textSecondary, 32.dp) {
+                                        controller.dismissUpdatePopup()
+                                    }
+                                }
+
+                                if (appUpdateInfo.releaseNotes.isNotBlank()) {
+                                    Box(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .alanNeuInset(cornerRadius = 14.dp)
+                                            .padding(11.dp)
+                                    ) {
+                                        Text(
+                                            text = appUpdateInfo.releaseNotes,
+                                            color = p.textSecondary,
+                                            fontSize = 10.8.sp,
+                                            maxLines = 7,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                }
+
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                                    Box(
+                                        contentAlignment = Alignment.Center,
+                                        modifier = Modifier
+                                            .weight(0.85f)
+                                            .height(42.dp)
+                                            .alanNeuInset(cornerRadius = 13.dp)
+                                            .alanSpringClickable { controller.dismissUpdatePopup() }
+                                    ) {
+                                        Text("بعداً", color = p.textSecondary, fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                                    }
+                                    Box(
+                                        contentAlignment = Alignment.Center,
+                                        modifier = Modifier
+                                            .weight(1.35f)
+                                            .height(42.dp)
+                                            .alanLiquidGlass(highlighted = true, cornerRadius = 13.dp, accentBorderColor = p.emerald)
+                                            .alanSpringClickable {
+                                                controller.dismissUpdatePopup()
+                                                try {
+                                                    context.startActivity(
+                                                        Intent(Intent.ACTION_VIEW, Uri.parse(appUpdateInfo.releaseUrl)).apply {
+                                                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                                        }
+                                                    )
+                                                } catch (_: Throwable) {}
+                                            }
+                                    ) {
+                                        Text("دانلود نسخه جدید", color = p.emerald, fontWeight = FontWeight.ExtraBold, fontSize = 12.5.sp)
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }

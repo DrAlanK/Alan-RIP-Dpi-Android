@@ -160,7 +160,7 @@ class AlanVpnService : VpnService() {
             }
             ACTION_START_TUN -> {
                 val socksPort = intent?.getIntExtra(EXTRA_SOCKS_PORT, 10808) ?: 10808
-                val mtu = (intent?.getIntExtra(EXTRA_TUN_MTU, 1360) ?: 1360).coerceIn(1280, 1500)
+                val mtu = (intent?.getIntExtra(EXTRA_TUN_MTU, 1280) ?: 1280).coerceIn(1280, 1500)
                 val dns = intent?.getStringExtra(EXTRA_TUN_DNS)?.ifBlank { "1.1.1.1" } ?: "1.1.1.1"
                 val title = intent?.getStringExtra(EXTRA_PROFILE_TITLE).orEmpty().ifBlank { APP_NAME }
                 val vecLabel = intent?.getStringExtra(EXTRA_VECTOR_LABEL).orEmpty()
@@ -269,6 +269,7 @@ class AlanVpnService : VpnService() {
                         .setMtu(mtu)
                         .addAddress(tunIp, prefix)
                         .addRoute("0.0.0.0", 0)
+                        .allowBypass()
 
                     val cleanDns = dns.split(",").map { it.trim() }.filter { it.isNotEmpty() }
                     if (cleanDns.isEmpty()) {

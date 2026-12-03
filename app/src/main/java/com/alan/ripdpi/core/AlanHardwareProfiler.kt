@@ -33,7 +33,8 @@ data class HardwareHealthSnapshot(
     val lastAuditTime: String = "—",
     val nextAuditMinutesLeft: Int = 20,
     val totalAutoHeals: Int = 0,
-    val lastHealSummary: String = "سیستم پایدار است؛ نشتی شناسایی نشده"
+    val lastHealSummary: String = "مدیریت حافظه هوشمند ART فعال است (بدون GC مزاحم)",
+    val carrierSummary: CarrierLearningSummary = CarrierLearningSummary()
 )
 
 object AlanHardwareProfiler {
@@ -51,7 +52,7 @@ object AlanHardwareProfiler {
     @Volatile var lastAuditElapsedMs: Long = SystemClock.elapsedRealtime()
     @Volatile var lastAuditClockLabel: String = "—"
     @Volatile var totalAutoHeals: Int = 0
-    @Volatile var lastHealSummary: String = "سیستم پایدار است؛ نشتی شناسایی نشده"
+    @Volatile var lastHealSummary: String = "مدیریت حافظه هوشمند ART فعال است (بدون GC مزاحم)"
 
     fun resetPeaks() {
         peakHeapMb = 0f
@@ -194,7 +195,8 @@ object AlanHardwareProfiler {
             lastAuditTime = lastAuditClockLabel,
             nextAuditMinutesLeft = minsLeft,
             totalAutoHeals = totalAutoHeals,
-            lastHealSummary = lastHealSummary
+            lastHealSummary = lastHealSummary,
+            carrierSummary = AlanCarrierMemory.getSummary(context)
         )
     }
 }

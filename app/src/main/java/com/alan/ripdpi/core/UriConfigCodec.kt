@@ -767,7 +767,7 @@ object UriConfigCodec {
         }
     }
 
-    fun buildVectorPlan(profile: ProfileItem, settings: EngineSettings): List<BypassVector> {
+    fun buildVectorPlan(profile: ProfileItem, settings: EngineSettings, carrierLearnedVectors: List<String> = emptyList()): List<BypassVector> {
         val baseVectors = VectorCatalog.filterVectorsByMode(settings.engineMode).filter { it.family != "DIRECT" }
         val directVec = VectorCatalog.findVector("VEC-00")
         val uriLow = profile.uri.lowercase(java.util.Locale.US)
@@ -791,11 +791,21 @@ object UriConfigCodec {
         }
 
         val ordered = baseVectors.toMutableList()
+        // 1. Prioritize operator-learned winners (from AlanCarrierMemory)
+        for (learnedId in carrierLearnedVectors.asReversed()) {
+            val lv = VectorCatalog.findVector(learnedId)
+            if (lv.family != "DIRECT") {
+                ordered.remove(lv)
+                ordered.add(0, lv)
+            }
+        }
+        // 2. Prioritize this profile's cached winning vector from previous connections
         if (profile.cachedVectorId.isNotBlank() && !profile.cachedVectorId.equals("AUTO", true)) {
             val cv = VectorCatalog.findVector(profile.cachedVectorId)
             ordered.remove(cv)
             ordered.add(0, cv)
         }
+        // 3. Explicit user-pinned vector always goes first
         if (profile.preferredVectorId.isNotBlank() && !profile.preferredVectorId.equals("AUTO", true)) {
             val pv = VectorCatalog.findVector(profile.preferredVectorId)
             ordered.remove(pv)

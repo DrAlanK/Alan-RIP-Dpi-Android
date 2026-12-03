@@ -1,6 +1,7 @@
 package com.alan.ripdpi.ui
 
 import com.alan.ripdpi.model.CountryPaletteRegistry
+import com.alan.ripdpi.core.AppUpdateInfo
 import com.alan.ripdpi.core.HardwareHealthSnapshot
 import com.alan.ripdpi.model.VectorCatalog
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -133,7 +134,7 @@ data class EngineSettings(
     val manualVectorId: String = "VEC-01",
     val forwardStrideBytes: Int = 400,
     val strideJitterBytes: Int = 32,
-    val tunMtu: Int = 1360,
+    val tunMtu: Int = 1280,
     val tunDns: String = "1.1.1.1",
     val socksPort: Int = 10808,
     val httpPort: Int = 10809,
@@ -188,7 +189,8 @@ data class ScanResultRow(
     val detail: String = "",
     val countryCode: String = "UN",
     val flagEmoji: String = "",
-    val uploadKbps: Float = 0f
+    val uploadKbps: Float = 0f,
+    val downloadKbps: Double = 0.0
 )
 
 data class ScanUiState(
@@ -436,6 +438,13 @@ interface AlanEngineController {
     fun resetHardwarePeaks() {}
     fun exportAllLogsText(): String = logs.value.joinToString("\n")
     fun importBypassListFromText(targetType: String, rawText: String, replaceExisting: Boolean = false): Int = 0
+
+    val appUpdateInfo: StateFlow<AppUpdateInfo>
+        get() = MutableStateFlow(AppUpdateInfo())
+
+    fun dismissUpdatePopup() {}
+    fun pingActiveTarget() {}
+    fun setAppForeground(inForeground: Boolean) {}
 }
 
 class DemoAlanEngineController : AlanEngineController {

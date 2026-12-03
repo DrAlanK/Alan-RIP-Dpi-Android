@@ -64,6 +64,7 @@ import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.CancellationException
 import java.net.InetAddress
@@ -154,6 +155,9 @@ class AlanAutoPilotEngine private constructor(context: Context) : AlanEngineCont
     private val lastLogEmitMs = AtomicLong(0L)
     private val _hardwareHealth = MutableStateFlow(HardwareHealthSnapshot())
     override val hardwareHealth: StateFlow<HardwareHealthSnapshot> = _hardwareHealth.asStateFlow()
+    private val _appUpdateInfo = MutableStateFlow(AppUpdateInfo())
+    override val appUpdateInfo: StateFlow<AppUpdateInfo> = _appUpdateInfo.asStateFlow()
+    private val appInForeground = AtomicBoolean(true)
     private val _logs = MutableStateFlow<List<String>>(emptyList())
     override val logs: StateFlow<List<String>> = _logs.asStateFlow()
 
@@ -212,7 +216,16 @@ class AlanAutoPilotEngine private constructor(context: Context) : AlanEngineCont
 
 
     init {
+        AlanCarrierMemory.init(appContext)
         loadPersistentData()
+        scope.launch(Dispatchers.IO) {
+            delay(2500L)
+            val upd = AlanAppUpdater.checkForAppUpdate()
+            if (upd.available) {
+                _appUpdateInfo.value = upd
+                appendLog("[Update] نسخه جدید ${upd.latestTag} در دسترس است!")
+            }
+        }
         if (_settings.value.autoPilot) selectConfig(-1)
         loadScanCacheFromDisk()
         ensureOfficialSubscriptionRegistered()
@@ -220,7 +233,7 @@ class AlanAutoPilotEngine private constructor(context: Context) : AlanEngineCont
         startSelfHealingWatchdog()
         startMemoryLeakGuard()
         triggerInstantGeoLocationProbes(_profiles.value.filter { it.countryCode == "UN" }, allowMicroTunnelForCdn = false)
-        scope.launch { delay(250L); appendLog("[Alan-RIP-Dpi v1.9.0] Core Ready (${xrayCoreManager.getXrayVersion()})") }
+        scope.launch { delay(250L); appendLog("[Alan-RIP-Dpi v2.0.0] Core Ready (${xrayCoreManager.getXrayVersion()})") }
     }
 
     fun bindVpnPermissionRequester(requester: ((() -> Unit) -> Unit)?) {
@@ -398,6 +411,14 @@ class AlanAutoPilotEngine private constructor(context: Context) : AlanEngineCont
         _selectedIndex.value = index
         _profiles.value = list.mapIndexed { idx, item -> item.copy(isSelected = idx == index) }
         val chosen = _profiles.value[index]
+        selectedProfileUidPersist = chosen.uid
+        try {
+            appContext.getSharedPreferences("alan_rip_dpi_prefs", Context.MODE_PRIVATE)
+                .edit()
+                .putString("selectedProfileUid", chosen.uid)
+                .putInt("selectedIndex", index)
+                .apply()
+        } catch (_: Throwable) {}
         _settings.update { it.copy(autoPilot = false, autoConnectSource = "USER_CONFIGS") }
         saveSettingsToDisk()
         saveRepositoryToDisk()
@@ -416,7 +437,7 @@ class AlanAutoPilotEngine private constructor(context: Context) : AlanEngineCont
                 accentSecondaryColor = chosen.accentSecondaryColor
             )
         }
-        appendLog("[Profile] کانفیگ شخصی انتخاب شد: '${chosen.name}' (${chosen.protocol} • ${chosen.host}:${chosen.port})")
+        appendLog("[Profile] کانفیگ شخصی انتخاب و ذخیره شد: '${chosen.name}' (${chosen.protocol} • ${chosen.host}:${chosen.port})")
         if (_engineState.value == EngineState.CONNECTED) {
             startManualConnect(index)
         }
@@ -1770,7 +1791,8 @@ class AlanAutoPilotEngine private constructor(context: Context) : AlanEngineCont
                                                 detail = detailStr,
                                                 countryCode = cSpec.code,
                                                 flagEmoji = cSpec.flagEmoji,
-                                                uploadKbps = ulKbps
+                                                uploadKbps = ulKbps,
+                                                downloadKbps = dlKbps.toDouble()
                                             )
                                         )
                                     }
@@ -4038,7 +4060,13 @@ class AlanAutoPilotEngine private constructor(context: Context) : AlanEngineCont
 
         val finalPing = verifiedLatencyMs.toInt().coerceAtLeast(1)
         pushPingSample(finalPing.toFloat())
+        val currentCarrier = AlanCarrierMemory.detectCurrentCarrier(appContext)
+        val usedCleanIp = if (profile.host != profile.originalHost && profile.originalHost.isNotBlank()) profile.host else ""
+        AlanCarrierMemory.recordSuccess(appContext, vector.vectorId, finalPing, usedCleanIp)
+        selectedProfileUidPersist = profile.uid
         updateProfileStatus(profile.uid, cachedVectorId = vector.vectorId, pingMs = finalPing, status = "VERIFIED")
+        saveSettingsToDisk()
+        appendLog("[CarrierLearn] ذخیره شد -> ${AlanCarrierMemory.carrierPersianLabel(currentCarrier)} | ${vector.vectorId} (${finalPing}ms)")
         for (s in 1..6) { updateStageState(s, "DONE", "تایید شد", "OK") }
         updateStageState(7, "DONE", "تونل AlanTUN فعال شد", "${country.flagEmoji} ${vector.vectorId}")
 
@@ -4486,7 +4514,14 @@ class AlanAutoPilotEngine private constructor(context: Context) : AlanEngineCont
         scope.launch {
             var notifTickMod = 0
             while (isActive) {
-                delay(if (_engineState.value == EngineState.CONNECTED) 1500L else 4000L)
+                val isConn = _engineState.value == EngineState.CONNECTED
+                val inFg = appInForeground.get()
+                val sleepMs = when {
+                    !isConn -> 5000L
+                    inFg -> 1500L
+                    else -> 4000L
+                }
+                delay(sleepMs)
                 if (_engineState.value != EngineState.CONNECTED) continue
                 val bridge = liveBridge ?: continue
 
@@ -4497,44 +4532,45 @@ class AlanAutoPilotEngine private constructor(context: Context) : AlanEngineCont
                 prevTxBytes = curTx
                 prevRxBytes = curRx
 
-                val txKbps = deltaTx.toDouble() / 1024.0
-                val rxKbps = deltaRx.toDouble() / 1024.0
-                val uptimeSec = ((System.currentTimeMillis() - connectedTimestampMs) / 1000L).coerceAtLeast(0L)
+                val elapsedSec = sleepMs / 1000.0
+                val txKbps = (deltaTx.toDouble() / 1024.0) / elapsedSec
+                val rxKbps = (deltaRx.toDouble() / 1024.0) / elapsedSec
+                val rxStr = formatByteRate(rxKbps)
+                val txStr = formatByteRate(txKbps)
 
-                val (rxHist, txHist, pingHist) = synchronized(historyLock) {
-                    pushBounded(rxHistoryQueue, rxKbps.toFloat())
-                    pushBounded(txHistoryQueue, txKbps.toFloat())
-                    if (pingHistoryQueue.isEmpty() && _telemetry.value.pingMs > 0) {
-                        pushBounded(pingHistoryQueue, _telemetry.value.pingMs.toFloat())
+                if (inFg) {
+                    val uptimeSec = ((System.currentTimeMillis() - connectedTimestampMs) / 1000L).coerceAtLeast(0L)
+                    val (rxHist, txHist, pingHist) = synchronized(historyLock) {
+                        pushBounded(rxHistoryQueue, rxKbps.toFloat())
+                        pushBounded(txHistoryQueue, txKbps.toFloat())
+                        if (pingHistoryQueue.isEmpty() && _telemetry.value.pingMs > 0) {
+                            pushBounded(pingHistoryQueue, _telemetry.value.pingMs.toFloat())
+                        }
+                        Triple(rxHistoryQueue.toList(), txHistoryQueue.toList(), pingHistoryQueue.toList())
                     }
-                    Triple(
-                        rxHistoryQueue.toList(),
-                        txHistoryQueue.toList(),
-                        pingHistoryQueue.toList()
-                    )
+                    _telemetry.update {
+                        it.copy(
+                            uptimeLabel = formatUptimeHms(uptimeSec),
+                            txRateKbps = txKbps.toFloat(),
+                            rxRateKbps = rxKbps.toFloat(),
+                            txRateLabel = txStr,
+                            rxRateLabel = rxStr,
+                            rxHistory = rxHist,
+                            txHistory = txHist,
+                            pingHistory = pingHist
+                        )
+                    }
                 }
 
-                _telemetry.update {
-                    it.copy(
-                        uptimeLabel = formatUptimeHms(uptimeSec),
-                        txRateKbps = txKbps.toFloat(),
-                        rxRateKbps = rxKbps.toFloat(),
-                        txRateLabel = formatByteRate(txKbps),
-                        rxRateLabel = formatByteRate(rxKbps),
-                        rxHistory = rxHist,
-                        txHistory = txHist,
-                        pingHistory = pingHist
-                    )
-                }
-                notifTickMod = (notifTickMod + 1) % 3
-                if (_engineState.value == EngineState.CONNECTED && notifTickMod == 0 && !_settings.value.tunnelMode.equals("PROXY", true)) {
+                notifTickMod = (notifTickMod + 1) % 2
+                if ((notifTickMod == 0 || !inFg) && !_settings.value.tunnelMode.equals("PROXY", true)) {
                     val tNow = _telemetry.value
                     val remarkTitle = tNow.activeProfileName.trim().ifBlank { APP_NAME }
                     val vecTag = if (tNow.pingMs > 0) "${tNow.activeVectorId} • ${tNow.pingMs}ms" else tNow.activeVectorId
                     AlanVpnService.activeInstance?.updateNotificationLive(
                         profileTitle = remarkTitle,
                         vectorLabel = vecTag,
-                        speedLine = "↓ ${tNow.rxRateLabel}  •  ↑ ${tNow.txRateLabel}"
+                        speedLine = "↓ $rxStr  •  ↑ $txStr"
                     )
                 }
             }
@@ -4545,7 +4581,9 @@ class AlanAutoPilotEngine private constructor(context: Context) : AlanEngineCont
         scope.launch {
             var lastCheckedRx = 0L
             while (isActive) {
-                delay(45_000L)
+                // Adaptive interval: 60s when stable, 10s when shaky/recovering
+                val waitMs = if (watchdogFailureStreak > 0) 10_000L else 60_000L
+                delay(waitMs)
                 val cfg = _settings.value
                 if (_engineState.value != EngineState.CONNECTED || !cfg.autoPilot || !cfg.selfHealingWatchdog) {
                     watchdogFailureStreak = 0
@@ -4554,6 +4592,7 @@ class AlanAutoPilotEngine private constructor(context: Context) : AlanEngineCont
                 }
                 if (pipelineMutex.isLocked) continue
 
+                // Passive traffic check: if real data flowed, tunnel is healthy -> zero active probe battery cost!
                 val curRx = liveBridge?.rxBytesTotal?.get() ?: 0L
                 if (curRx - lastCheckedRx >= 2048L) {
                     lastCheckedRx = curRx
@@ -4568,11 +4607,8 @@ class AlanAutoPilotEngine private constructor(context: Context) : AlanEngineCont
                     watchdogFailureStreak = 0
                     val pMs = probe.latencyMs.toInt()
                     pushPingSample(pMs.toFloat())
-                    _telemetry.update {
-                        it.copy(
-                            pingMs = pMs,
-                            pingHistory = snapshotQueue(pingHistoryQueue)
-                        )
+                    if (appInForeground.get()) {
+                        _telemetry.update { it.copy(pingMs = pMs, pingHistory = snapshotQueue(pingHistoryQueue)) }
                     }
                     continue
                 }
@@ -4583,8 +4619,10 @@ class AlanAutoPilotEngine private constructor(context: Context) : AlanEngineCont
                     watchdogFailureStreak = 0
                     val bridge = liveBridge ?: continue
                     val activeProfile = _profiles.value.getOrNull(_selectedIndex.value) ?: continue
-                    val plan = UriConfigCodec.buildVectorPlan(activeProfile, cfg)
                     val curId = bridge.getCurrentVector().vectorId
+                    AlanCarrierMemory.recordFailure(appContext, curId)
+                    val learned = AlanCarrierMemory.getTopVectorIdsForCarrier(AlanCarrierMemory.detectCurrentCarrier(appContext))
+                    val plan = UriConfigCodec.buildVectorPlan(activeProfile, cfg, learned)
 
                     appendLog("Watchdog healing: rotating vector from $curId...")
                     var healed = false
@@ -4597,6 +4635,7 @@ class AlanAutoPilotEngine private constructor(context: Context) : AlanEngineCont
                         if (verify.ok) {
                             healed = true
                             val newPing = verify.latencyMs.toInt()
+                            AlanCarrierMemory.recordSuccess(appContext, candidate.vectorId, newPing)
                             pushPingSample(newPing.toFloat())
                             updateProfileStatus(activeProfile.uid, candidate.vectorId, newPing, "VERIFIED")
                             val layer = activeProfile.sni.ifBlank { activeProfile.host }
@@ -4610,7 +4649,7 @@ class AlanAutoPilotEngine private constructor(context: Context) : AlanEngineCont
                                 )
                             }
                             AlanVpnService.activeInstance?.updateNotificationSummary(
-                                "${activeProfile.flagEmoji} ${activeProfile.name}",
+                                activeProfile.name.trim().ifBlank { APP_NAME },
                                 candidate.vectorId
                             )
                             appendLog("Watchdog healed tunnel via ${candidate.vectorId} (${newPing}ms)")
@@ -4877,7 +4916,7 @@ class AlanAutoPilotEngine private constructor(context: Context) : AlanEngineCont
             list.mapIndexed { idx, p ->
                 if (p.uid == uid) {
                     p.copy(
-                        cachedVectorId = cachedVectorId,
+                        cachedVectorId = cachedVectorId.ifBlank { p.cachedVectorId },
                         pingMs = pingMs,
                         status = status,
                         isSelected = idx == selIdx
@@ -4941,7 +4980,7 @@ class AlanAutoPilotEngine private constructor(context: Context) : AlanEngineCont
             } catch (_: Throwable) {
                 return@withLock "UN"
             }
-            val plan = UriConfigCodec.buildVectorPlan(profile, cfg).take(2)
+            val plan = UriConfigCodec.buildVectorPlan(profile, cfg, AlanCarrierMemory.getTopVectorIdsForCarrier(AlanCarrierMemory.detectCurrentCarrier(appContext))).take(2)
             val bridge = FullDuplexMutatorBridge(
                 listenPort = session.bridgePort,
                 initialRemoteHost = session.remoteHost,
@@ -5198,8 +5237,8 @@ class AlanAutoPilotEngine private constructor(context: Context) : AlanEngineCont
                 try {
                     val j = JSONObject(settingsFile.readText(Charsets.UTF_8))
                     configuredBridgePort = j.optInt("bridgePort", 20809)
-                    selectedProfileUidPersist = j.optString("selectedProfileUid", "")
-                    savedSelectedIdx = j.optInt("selectedIndex", 0)
+                    selectedProfileUidPersist = j.optString("selectedProfileUid", "").ifBlank { appContext.getSharedPreferences("alan_rip_dpi_prefs", Context.MODE_PRIVATE).getString("selectedProfileUid", "") ?: "" }
+                    savedSelectedIdx = j.optInt("selectedIndex", appContext.getSharedPreferences("alan_rip_dpi_prefs", Context.MODE_PRIVATE).getInt("selectedIndex", 0))
                     _autoMethodStatus.value = j.optString("autoMethodStatus", "")
                     _settings.value = EngineSettings(
                         autoPilot = j.optBoolean("autoPilot", true),
@@ -5219,7 +5258,7 @@ class AlanAutoPilotEngine private constructor(context: Context) : AlanEngineCont
                         manualVectorId = j.optString("manualVectorId", "VEC-01"),
                         forwardStrideBytes = j.optInt("forwardStrideBytes", 400),
                         strideJitterBytes = j.optInt("strideJitterBytes", 32),
-                        tunMtu = j.optInt("tunMtu", 1360),
+                        tunMtu = j.optInt("tunMtu", 1280),
                         tunDns = j.optString("tunDns", "1.1.1.1"),
                         socksPort = j.optInt("socksPort", 10808),
                         httpPort = j.optInt("httpPort", 10809),
@@ -5421,8 +5460,16 @@ class AlanAutoPilotEngine private constructor(context: Context) : AlanEngineCont
                     put("memoryAuditIntervalMin", s.memoryAuditIntervalMin)
                     put("autoMethodStatus", _autoMethodStatus.value)
                     put("bridgePort", configuredBridgePort)
-                    put("selectedProfileUid", selectedProfileUidPersist)
+                    put("selectedProfileUid", _profiles.value.getOrNull(_selectedIndex.value)?.uid ?: selectedProfileUidPersist)
                     put("selectedIndex", _selectedIndex.value)
+                    val uidNow = _profiles.value.getOrNull(_selectedIndex.value)?.uid ?: selectedProfileUidPersist
+                    try {
+                        appContext.getSharedPreferences("alan_rip_dpi_prefs", Context.MODE_PRIVATE)
+                            .edit()
+                            .putString("selectedProfileUid", uidNow)
+                            .putInt("selectedIndex", _selectedIndex.value)
+                            .apply()
+                    } catch (_: Throwable) {}
                 }
                 settingsFile.writeText(j.toString(2), Charsets.UTF_8)
                 appContext.getSharedPreferences("alan_rip_dpi_prefs", Context.MODE_PRIVATE)
@@ -5548,18 +5595,15 @@ class AlanAutoPilotEngine private constructor(context: Context) : AlanEngineCont
 
     private fun startMemoryLeakGuard() {
         scope.launch(Dispatchers.IO) {
-            AlanHardwareProfiler.auditIntervalMinutes = _settings.value.memoryAuditIntervalMin.coerceIn(5, 120)
+            AlanHardwareProfiler.auditIntervalMinutes = _settings.value.memoryAuditIntervalMin.coerceIn(10, 120)
             AlanHardwareProfiler.lastAuditElapsedMs = android.os.SystemClock.elapsedRealtime()
-            delay(15_000L)
             while (isActive) {
-                // Quick safety check every 2 minutes + full scheduled cleanup every 20 minutes (configurable)
-                delay(120_000L)
+                // Lightweight passive cache hygiene only — NO manual System.gc() stop-the-world pauses!
+                val intervalMin = _settings.value.memoryAuditIntervalMin.coerceIn(10, 120)
+                AlanHardwareProfiler.auditIntervalMinutes = intervalMin
+                delay(intervalMin * 60_000L)
                 try {
-                    val intervalMin = _settings.value.memoryAuditIntervalMin.coerceIn(5, 120)
-                    AlanHardwareProfiler.auditIntervalMinutes = intervalMin
-                    val sinceLastMs = android.os.SystemClock.elapsedRealtime() - AlanHardwareProfiler.lastAuditElapsedMs
-                    val scheduledDue = sinceLastMs >= (intervalMin * 60_000L)
-                    runSafeMemoryGuardCycle(forceFullAudit = scheduledDue, triggerLabel = if (scheduledDue) "چک دوره‌ای ${intervalMin} دقیقه‌ای" else "پایش فشار")
+                    runSafeMemoryGuardCycle(forceFullAudit = true, triggerLabel = "پاکسازی سبک دوره‌ای")
                 } catch (_: Throwable) {
                 }
             }
@@ -5570,20 +5614,12 @@ class AlanAutoPilotEngine private constructor(context: Context) : AlanEngineCont
         try {
             val sessions = liveBridge?.activeSessionCount ?: 0
             val before = AlanHardwareProfiler.captureSnapshot(appContext, sessions)
-            val heapRatio = before.javaHeapUsedMb / before.javaHeapMaxMb.coerceAtLeast(1f)
-            val softPressure = heapRatio >= 0.70f || before.totalRssMb >= 210f || before.openFds >= 250 || before.activeThreads >= 85
-            val criticalPressure = heapRatio >= 0.82f || before.totalRssMb >= 260f || before.openFds >= 360
 
-            if (!forceFullAudit && !softPressure) {
-                _hardwareHealth.value = before
-                return
-            }
-
-            // Tier 1: Non-crashing cache, log & buffer pool trim
+            // Trim only logs, buffer pool & dead sockets — let Android ART handle GC optimally!
             var trimmedLogs = 0
             synchronized(logLinesBuffer) {
-                if (logLinesBuffer.size > 250) {
-                    trimmedLogs = logLinesBuffer.size - 250
+                if (logLinesBuffer.size > 350) {
+                    trimmedLogs = logLinesBuffer.size - 350
                     logLinesBuffer.subList(0, trimmedLogs).clear()
                     _logs.value = ArrayList(logLinesBuffer)
                 }
@@ -5594,33 +5630,14 @@ class AlanAutoPilotEngine private constructor(context: Context) : AlanEngineCont
                 }
             }
             val freedPool = FullDuplexMutatorBridge.trimGlobalCaches()
-
-            // Tier 2: Sweep any leaked/dead sockets safely without crashing or killing VPN
-            val sweptSockets = if (softPressure || criticalPressure || forceFullAudit) {
-                try { liveBridge?.sweepDeadSockets() ?: 0 } catch (_: Throwable) { 0 }
-            } else 0
-
-            if (softPressure || criticalPressure || forceFullAudit) {
-                AlanHardwareProfiler.forceGc()
-            }
+            val sweptSockets = try { liveBridge?.sweepDeadSockets() ?: 0 } catch (_: Throwable) { 0 }
 
             val after = AlanHardwareProfiler.captureSnapshot(appContext, liveBridge?.activeSessionCount ?: 0)
-            val didHeal = softPressure || criticalPressure || trimmedLogs > 0 || freedPool > 0 || sweptSockets > 0
-            val statusTag = when {
-                criticalPressure && (after.javaHeapUsedMb / after.javaHeapMaxMb.coerceAtLeast(1f)) >= 0.80f -> "ELEVATED"
-                didHeal -> "HEALED"
-                else -> "HEALTHY"
-            }
-            val msg = if (didHeal) {
-                "$triggerLabel: Heap ${"%.1f".format(before.javaHeapUsedMb)}→${"%.1f".format(after.javaHeapUsedMb)}MB • FDs ${before.openFds}→${after.openFds} (سوکت پاک‌شده: $sweptSockets)"
-            } else {
-                "$triggerLabel: حافظه کاملاً سالم (Heap ${"%.1f".format(after.javaHeapUsedMb)}MB • FDs ${after.openFds})"
-            }
-            AlanHardwareProfiler.markAuditCompleted(healed = didHeal, summary = msg, status = statusTag)
+            val didTrim = trimmedLogs > 0 || freedPool > 0 || sweptSockets > 0
+            val msg = "$triggerLabel: کش/بافر هرس شد ($freedPool) • سوکت مرده: $sweptSockets • Heap=${"%.1f".format(after.javaHeapUsedMb)}MB"
+            AlanHardwareProfiler.markAuditCompleted(healed = didTrim, summary = msg, status = "HEALTHY")
             _hardwareHealth.value = AlanHardwareProfiler.captureSnapshot(appContext, liveBridge?.activeSessionCount ?: 0)
-            appendLog("[MemGuard] $msg")
-        } catch (t: Throwable) {
-            appendLog("[MemGuard] Safe guard caught: ${t.javaClass.simpleName}")
+        } catch (_: Throwable) {
         }
     }
 
@@ -5634,6 +5651,49 @@ class AlanAutoPilotEngine private constructor(context: Context) : AlanEngineCont
     override fun runMemoryAuditNow() {
         scope.launch(Dispatchers.IO) {
             runSafeMemoryGuardCycle(forceFullAudit = true, triggerLabel = "پاکسازی دستی")
+        }
+    }
+
+    override fun dismissUpdatePopup() {
+        _appUpdateInfo.value = _appUpdateInfo.value.copy(available = false)
+    }
+
+    override fun setAppForeground(inForeground: Boolean) {
+        appInForeground.set(inForeground)
+    }
+
+
+    override fun pingActiveTarget() {
+        scope.launch(Dispatchers.IO) {
+            val session = liveSession
+            if (_engineState.value == EngineState.CONNECTED && session != null) {
+                appendLog("[Ping] در حال تست پینگ واقعی تونل فعال...")
+                val probe = TunnelStreamVerifier.fastProbe(session.httpPort, 4000L)
+                if (probe.ok) {
+                    val pMs = probe.latencyMs.toInt().coerceAtLeast(1)
+                    pushPingSample(pMs.toFloat())
+                    _telemetry.update {
+                        it.copy(
+                            pingMs = pMs,
+                            pingHistory = snapshotQueue(pingHistoryQueue),
+                            statusDetail = "پینگ واقعی تونل تایید شد: ${pMs}ms  •  ${it.activeVectorId}"
+                        )
+                    }
+                    appendLog("[Ping] پینگ واقعی تونل فعال: ${pMs}ms")
+                } else {
+                    _telemetry.update { it.copy(statusDetail = "تست پینگ تونل ناموفق بود (${probe.reason})") }
+                    appendLog("[Ping] خطا در پینگ تونل: ${probe.reason}")
+                }
+            } else {
+                val idx = _selectedIndex.value
+                val prof = _profiles.value.getOrNull(idx)
+                if (prof != null) {
+                    appendLog("[Ping] تست سریع پینگ کانفیگ '${prof.name}'...")
+                    pingSingleConfig(idx, true)
+                } else {
+                    _telemetry.update { it.copy(statusDetail = "کانفیگی برای پینگ انتخاب نشده است.") }
+                }
+            }
         }
     }
 
