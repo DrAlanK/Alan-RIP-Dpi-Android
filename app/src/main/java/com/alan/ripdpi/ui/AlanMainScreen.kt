@@ -194,7 +194,7 @@ fun AlanMainScreen(
             if (telemetry.isConnected) {
                 p.emerald.copy(alpha = if (darkTheme) 0.14f else 0.10f)
             } else {
-                p.accentGold.copy(alpha = if (darkTheme) 0.12f else 0.09f)
+                p.accentGold.copy(alpha = if (darkTheme) 0.065f else 0.05f)
             }
         }
         val ambientBottomCol = remember(darkTheme) {
@@ -604,7 +604,7 @@ fun AlanMainScreen(
                         } else {
                             Brush.verticalGradient(listOf(Color(0xECF0F6FF), Color(0xDFDCE7F8), Color(0xE6D0DEF4)))
                         }
-                        val glassBorderCol = if (darkTheme) p.accentGold.copy(alpha = 0.48f) else p.accentGold.copy(alpha = 0.52f)
+                        val glassBorderCol = if (darkTheme) p.accentGold.copy(alpha = 0.30f) else p.accentGold.copy(alpha = 0.34f)
 
                         // Collapsed State: iPhone-style Liquid Glass Orb (Snaps magnetically to top-bar corner cradle OR floats anywhere!)
                         AnimatedVisibility(

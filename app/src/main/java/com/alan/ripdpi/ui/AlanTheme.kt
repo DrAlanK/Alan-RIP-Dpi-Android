@@ -728,9 +728,9 @@ fun Modifier.alanLiquidGlass(
     val atmosphericSheen = remember(isDark, highlighted, accentCol) {
         Brush.verticalGradient(
             colors = listOf(
-                if (isDark) accentCol.copy(alpha = if (highlighted) 0.16f else 0.08f)
+                if (isDark) (if (highlighted) accentCol.copy(alpha = 0.09f) else Color(0xFFB8CBE6).copy(alpha = 0.07f))
                 else Color(0xFFF7FAFF).copy(alpha = if (highlighted) 0.72f else 0.55f),
-                if (isDark) Color(0xFF475A7D).copy(alpha = 0.05f) else accentCol.copy(alpha = 0.03f),
+                if (isDark) Color(0xFF475A7D).copy(alpha = 0.04f) else Color(0xFF9AB0D1).copy(alpha = 0.03f),
                 Color.Transparent
             )
         )
@@ -741,17 +741,17 @@ fun Modifier.alanLiquidGlass(
         if (isDark) {
             Brush.linearGradient(
                 colors = listOf(
-                    if (highlighted) accentCol.copy(alpha = 0.74f) else accentCol.copy(alpha = 0.34f),
+                    if (highlighted) accentCol.copy(alpha = 0.52f) else Color(0xFF8CA2C4).copy(alpha = 0.34f),
                     Color(0xFF4C5E80).copy(alpha = 0.26f),
                     Color(0xFF0E131E).copy(alpha = 0.45f),
-                    if (highlighted) accentCol.copy(alpha = 0.44f) else Color(0xFF5D7296).copy(alpha = 0.22f)
+                    if (highlighted) accentCol.copy(alpha = 0.30f) else accentCol.copy(alpha = 0.14f)
                 )
             )
         } else {
             Brush.linearGradient(
                 colors = listOf(
                     Color(0xFFFDFEFF).copy(alpha = 0.92f),
-                    if (highlighted) accentCol.copy(alpha = 0.54f) else accentCol.copy(alpha = 0.26f),
+                    if (highlighted) accentCol.copy(alpha = 0.38f) else Color(0xFF9EB3D2).copy(alpha = 0.34f),
                     Color(0xFF9EB3D2).copy(alpha = 0.46f),
                     Color(0xFFF7FAFF).copy(alpha = 0.78f)
                 )
@@ -760,9 +760,9 @@ fun Modifier.alanLiquidGlass(
     }
 
     val tintOverlay = if (highlighted) {
-        accentCol.copy(alpha = if (isDark) 0.11f else 0.08f)
+        accentCol.copy(alpha = if (isDark) 0.06f else 0.045f)
     } else {
-        accentCol.copy(alpha = if (isDark) 0.025f else 0.02f)
+        accentCol.copy(alpha = if (isDark) 0.008f else 0.008f)
     }
 
     this
@@ -863,8 +863,8 @@ fun Modifier.alanInteractiveLiquidGlass(
                 drawRoundRect(
                     brush = Brush.radialGradient(
                         colors = listOf(
-                            bloomCol.copy(alpha = (if (isDark) 0.48f else 0.34f) * g),
-                            (if (isDark) Color(0xFFFFE7AE) else Color(0xFFFFFFFF)).copy(alpha = (if (isDark) 0.20f else 0.42f) * g),
+                            bloomCol.copy(alpha = (if (isDark) 0.34f else 0.24f) * g),
+                            (if (isDark) Color(0xFFE4EEFC) else Color(0xFFFFFFFF)).copy(alpha = (if (isDark) 0.22f else 0.44f) * g),
                             Color.Transparent
                         ),
                         center = origin,
@@ -874,7 +874,7 @@ fun Modifier.alanInteractiveLiquidGlass(
                 )
                 // Bright refractive rim flash
                 drawRoundRect(
-                    color = bloomCol.copy(alpha = (if (isDark) 0.88f else 0.70f) * g),
+                    color = bloomCol.copy(alpha = (if (isDark) 0.68f else 0.54f) * g),
                     cornerRadius = cr,
                     style = Stroke(width = 1.65.dp.toPx() * (0.65f + 0.35f * g))
                 )
