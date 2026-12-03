@@ -19,7 +19,7 @@ android {
         applicationId = "com.alan.ripdpi"
         minSdk = 24
         targetSdk = 35
-        versionCode = 140
+        versionCode = 141
         versionName = "2.0.0"
     }
 
@@ -102,7 +102,7 @@ androidComponents {
                 it.filterType == FilterConfiguration.FilterType.ABI
             }?.identifier
             val mult = abiVersionMultipliers[abiName] ?: 4
-            output.versionCode.set(mult * 10000 + 140)
+            output.versionCode.set(mult * 10000 + 141)
         }
     }
 }

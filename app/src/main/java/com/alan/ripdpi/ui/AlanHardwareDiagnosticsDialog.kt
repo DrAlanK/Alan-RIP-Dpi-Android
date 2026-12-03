@@ -163,7 +163,7 @@ fun AlanHardwareDiagnosticsDialog(
                             Text("یادگیری خودکار اپراتور", color = p.accentGold, fontWeight = FontWeight.ExtraBold, fontSize = 11.5.sp)
                         }
                         Text(
-                            text = AlanCarrierMemory.carrierPersianLabel(carrierInfo.currentCarrier),
+                            text = AlanCarrierMemory.carrierPersianLabel(carrierInfo.currentCarrier) + if (carrierInfo.carrierDebugTag.isNotBlank()) " [${carrierInfo.carrierDebugTag}]" else "",
                             color = p.emerald,
                             fontWeight = FontWeight.Bold,
                             fontSize = 10.5.sp
@@ -223,8 +223,7 @@ fun AlanHardwareDiagnosticsDialog(
                         modifier = Modifier
                             .weight(1.25f)
                             .height(38.dp)
-                            .alanLiquidGlass(highlighted = true, cornerRadius = 12.dp)
-                            .alanSpringClickable { onRunMemoryAuditNow() }
+                            .alanInteractiveLiquidGlass(highlighted = true, cornerRadius = 12.dp, accentBorderColor = p.emerald) { onRunMemoryAuditNow() }
                     ) {
                         Text("هرس کش و سوکت", color = p.emerald, fontWeight = FontWeight.ExtraBold, fontSize = 11.sp)
                     }

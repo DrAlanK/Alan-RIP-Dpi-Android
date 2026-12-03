@@ -57,6 +57,15 @@ import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.ui.draw.shadow
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.foundation.interaction.PressInteraction
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.drawscope.Stroke
+import kotlinx.coroutines.launch
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.Immutable
@@ -682,7 +691,7 @@ fun sharePlainText(context: Context, title: String, text: String) {
 
 
 // ============================================================================
-// TRUE iOS LIQUID GLASS MODIFIER & SPRING PHYSICS — Cached Shaders, Low-CPU
+// APP-MATCHED LIQUID GLASS & iPHONE LOCK-SCREEN PIN BLOOM ANIMATION (0% Idle CPU)
 // ============================================================================
 fun Modifier.alanLiquidGlass(
     highlighted: Boolean = false,
@@ -694,88 +703,197 @@ fun Modifier.alanLiquidGlass(
     val shape = remember(cornerRadius) { RoundedCornerShape(cornerRadius) }
     val accentCol = accentBorderColor ?: p.accentGold
 
-    // Multi-stop translucent glass body (Apple VisionOS / iOS 26 Liquid Glass tinting)
+    // Atmospheric glass body tuned to Alan-RIP-Dpi's deep obsidian/gold & sapphire-pearl palette (zero washed-out white/gray!)
     val glassFill = remember(isDark, highlighted, accentCol) {
         if (isDark) {
             Brush.linearGradient(
                 colors = listOf(
-                    if (highlighted) Color(0xD4334059) else Color(0xBF2B354B),
-                    Color(0xA61B2232),
-                    Color(0xB8151B28)
+                    if (highlighted) Color(0xD4232C40) else Color(0xC21B2233),
+                    Color(0xAD141A26),
+                    Color(0xC4101520)
                 )
             )
         } else {
             Brush.linearGradient(
                 colors = listOf(
-                    if (highlighted) Color(0xF2FFFFFF) else Color(0xE0FFFFFF),
-                    Color(0xCCEAF1FC),
-                    Color(0xD8DCE7F7)
+                    if (highlighted) Color(0xE8F1F6FF) else Color(0xD6EBF2FC),
+                    Color(0xC4DCE7F7),
+                    Color(0xD4D1DEF2)
                 )
             )
         }
     }
 
-    // Specular top-left glass catchlight sheen
-    val specularTopSheen = remember(isDark, highlighted) {
+    // Subtle atmospheric catchlight sheen (warm champagne/emerald tint instead of harsh white fog)
+    val atmosphericSheen = remember(isDark, highlighted, accentCol) {
         Brush.verticalGradient(
             colors = listOf(
-                if (isDark) Color.White.copy(alpha = if (highlighted) 0.16f else 0.11f)
-                else Color.White.copy(alpha = 0.72f),
+                if (isDark) accentCol.copy(alpha = if (highlighted) 0.16f else 0.08f)
+                else Color(0xFFF7FAFF).copy(alpha = if (highlighted) 0.72f else 0.55f),
+                if (isDark) Color(0xFF475A7D).copy(alpha = 0.05f) else accentCol.copy(alpha = 0.03f),
                 Color.Transparent
             )
         )
     }
 
-    // Crisp refractive glass edge rim (bright top-left, soft bottom-right)
+    // Crisp refractive glass edge rim
     val refractiveRim = remember(isDark, highlighted, accentCol) {
         if (isDark) {
             Brush.linearGradient(
                 colors = listOf(
-                    if (highlighted) accentCol.copy(alpha = 0.78f) else Color.White.copy(alpha = 0.42f),
-                    Color.White.copy(alpha = 0.12f),
-                    if (highlighted) accentCol.copy(alpha = 0.34f) else Color.White.copy(alpha = 0.06f),
-                    if (highlighted) accentCol.copy(alpha = 0.50f) else Color.White.copy(alpha = 0.22f)
+                    if (highlighted) accentCol.copy(alpha = 0.74f) else accentCol.copy(alpha = 0.34f),
+                    Color(0xFF4C5E80).copy(alpha = 0.26f),
+                    Color(0xFF0E131E).copy(alpha = 0.45f),
+                    if (highlighted) accentCol.copy(alpha = 0.44f) else Color(0xFF5D7296).copy(alpha = 0.22f)
                 )
             )
         } else {
             Brush.linearGradient(
                 colors = listOf(
-                    Color.White.copy(alpha = 0.98f),
-                    if (highlighted) accentCol.copy(alpha = 0.48f) else Color(0xFFB8C7DF).copy(alpha = 0.55f),
-                    Color(0xFF9EB2CF).copy(alpha = 0.45f),
-                    Color.White.copy(alpha = 0.85f)
+                    Color(0xFFFDFEFF).copy(alpha = 0.92f),
+                    if (highlighted) accentCol.copy(alpha = 0.54f) else accentCol.copy(alpha = 0.26f),
+                    Color(0xFF9EB3D2).copy(alpha = 0.46f),
+                    Color(0xFFF7FAFF).copy(alpha = 0.78f)
                 )
             )
         }
     }
 
     val tintOverlay = if (highlighted) {
-        accentCol.copy(alpha = if (isDark) 0.10f else 0.07f)
+        accentCol.copy(alpha = if (isDark) 0.11f else 0.08f)
     } else {
-        Color.Transparent
+        accentCol.copy(alpha = if (isDark) 0.025f else 0.02f)
     }
 
     this
         .shadow(
-            elevation = if (highlighted) 10.dp else 6.dp,
+            elevation = if (highlighted) 9.dp else 5.dp,
             shape = shape,
             clip = false,
-            ambientColor = if (isDark) Color.Black.copy(alpha = 0.55f) else Color(0xFF8FA3C2).copy(alpha = 0.35f),
-            spotColor = if (highlighted) accentCol.copy(alpha = 0.28f) else Color.Black.copy(alpha = 0.40f)
+            ambientColor = if (isDark) Color.Black.copy(alpha = 0.60f) else Color(0xFF8CA1C2).copy(alpha = 0.34f),
+            spotColor = if (highlighted) accentCol.copy(alpha = 0.26f) else Color.Black.copy(alpha = 0.44f)
         )
         .clip(shape)
         .background(glassFill)
-        .background(specularTopSheen)
+        .background(atmosphericSheen)
         .background(tintOverlay)
-        .border(width = if (highlighted) 1.35.dp else 1.05.dp, brush = refractiveRim, shape = shape)
+        .border(width = if (highlighted) 1.3.dp else 1.dp, brush = refractiveRim, shape = shape)
 }
 
 /**
- * iOS-grade physical spring bounce feedback for glass & neumorphic buttons.
+ * iPhone Lock-Screen PIN Glass Button Animation:
+ * - On press down: instant luminous bloom flooding the glass from touch origin + glowing specular rim + subtle buoyant swell (1.045x)
+ * - On release: silky 380ms lingering afterglow decay + bouncy spring settle back to 1.0x
+ * - Zero ongoing CPU when idle!
+ */
+fun Modifier.alanInteractiveLiquidGlass(
+    highlighted: Boolean = false,
+    cornerRadius: Dp = 18.dp,
+    accentBorderColor: Color? = null,
+    enabled: Boolean = true,
+    onClick: () -> Unit
+): Modifier = composed {
+    val p = LocalAlanPalette.current
+    val isDark = p.isDark
+    val bloomCol = accentBorderColor ?: p.accentGold
+    val interactionSource = remember { MutableInteractionSource() }
+    val glowAnim = remember { Animatable(0f) }
+    val scaleAnim = remember { Animatable(1f) }
+    val touchOrigin = remember { mutableStateOf(Offset.Unspecified) }
+
+    LaunchedEffect(interactionSource) {
+        interactionSource.interactions.collect { interaction ->
+            when (interaction) {
+                is PressInteraction.Press -> {
+                    touchOrigin.value = interaction.pressPosition
+                    launch {
+                        glowAnim.animateTo(1f, animationSpec = tween(55, easing = FastOutSlowInEasing))
+                    }
+                    launch {
+                        scaleAnim.animateTo(
+                            1.045f,
+                            animationSpec = spring(
+                                dampingRatio = Spring.DampingRatioMediumBouncy,
+                                stiffness = Spring.StiffnessMedium
+                            )
+                        )
+                    }
+                }
+                is PressInteraction.Release, is PressInteraction.Cancel -> {
+                    launch {
+                        glowAnim.animateTo(0f, animationSpec = tween(380, easing = FastOutSlowInEasing))
+                    }
+                    launch {
+                        scaleAnim.animateTo(
+                            1f,
+                            animationSpec = spring(
+                                dampingRatio = Spring.DampingRatioMediumBouncy,
+                                stiffness = Spring.StiffnessMediumLow
+                            )
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    this
+        .graphicsLayer {
+            val s = scaleAnim.value
+            scaleX = s
+            scaleY = s
+        }
+        .alanLiquidGlass(
+            highlighted = highlighted,
+            cornerRadius = cornerRadius,
+            accentBorderColor = accentBorderColor
+        )
+        .drawWithContent {
+            drawContent()
+            val g = glowAnim.value
+            if (g > 0.008f && size.width > 2f && size.height > 2f) {
+                val cr = CornerRadius(cornerRadius.toPx(), cornerRadius.toPx())
+                val origin = if (touchOrigin.value == Offset.Unspecified) {
+                    Offset(size.width / 2f, size.height / 2f)
+                } else {
+                    touchOrigin.value
+                }
+                val radiusPx = (maxOf(size.width, size.height) * (0.72f + 0.55f * g)).coerceAtLeast(16f)
+                // Luminous iPhone passcode-style internal glass flood
+                drawRoundRect(
+                    brush = Brush.radialGradient(
+                        colors = listOf(
+                            bloomCol.copy(alpha = (if (isDark) 0.48f else 0.34f) * g),
+                            (if (isDark) Color(0xFFFFE7AE) else Color(0xFFFFFFFF)).copy(alpha = (if (isDark) 0.20f else 0.42f) * g),
+                            Color.Transparent
+                        ),
+                        center = origin,
+                        radius = radiusPx
+                    ),
+                    cornerRadius = cr
+                )
+                // Bright refractive rim flash
+                drawRoundRect(
+                    color = bloomCol.copy(alpha = (if (isDark) 0.88f else 0.70f) * g),
+                    cornerRadius = cr,
+                    style = Stroke(width = 1.65.dp.toPx() * (0.65f + 0.35f * g))
+                )
+            }
+        }
+        .clickable(
+            interactionSource = interactionSource,
+            indication = null,
+            enabled = enabled,
+            onClick = onClick
+        )
+}
+
+/**
+ * Tactile spring press animation for Neumorphic buttons (physical push-in depression & spring rebound).
  */
 fun Modifier.alanSpringClickable(
     enabled: Boolean = true,
-    pressedScale: Float = 0.96f,
+    pressedScale: Float = 0.94f,
     onClick: () -> Unit
 ): Modifier = composed {
     val interactionSource = remember { MutableInteractionSource() }
@@ -786,7 +904,7 @@ fun Modifier.alanSpringClickable(
             dampingRatio = Spring.DampingRatioMediumBouncy,
             stiffness = Spring.StiffnessMedium
         ),
-        label = "iosSpringScale"
+        label = "neuSpringScale"
     )
     this
         .graphicsLayer {
@@ -951,7 +1069,7 @@ fun AlanNeuIconButton(
                     Modifier.alanGlassCard(cornerRadius = 13.dp)
                 }
             )
-            .clickable(onClick = onClick)
+            .alanSpringClickable(pressedScale = 0.91f, onClick = onClick)
     ) {
         Icon(
             imageVector = icon,

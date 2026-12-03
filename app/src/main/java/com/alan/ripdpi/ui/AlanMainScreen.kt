@@ -600,11 +600,11 @@ fun AlanMainScreen(
                         val clampedDockY = dockStartY
 
                         val glassBg = if (darkTheme) {
-                            Brush.verticalGradient(listOf(Color(0xE02A3346), Color(0xD41A202D)))
+                            Brush.verticalGradient(listOf(Color(0xDA1E2638), Color(0xCE141A27), Color(0xD8101520)))
                         } else {
-                            Brush.verticalGradient(listOf(Color(0xF2FFFFFF), Color(0xE4DCE6F5)))
+                            Brush.verticalGradient(listOf(Color(0xECF0F6FF), Color(0xDFDCE7F8), Color(0xE6D0DEF4)))
                         }
-                        val glassBorderCol = if (darkTheme) p.accentGold.copy(alpha = 0.45f) else p.accentGold.copy(alpha = 0.56f)
+                        val glassBorderCol = if (darkTheme) p.accentGold.copy(alpha = 0.48f) else p.accentGold.copy(alpha = 0.52f)
 
                         // Collapsed State: iPhone-style Liquid Glass Orb (Snaps magnetically to top-bar corner cradle OR floats anywhere!)
                         AnimatedVisibility(
@@ -619,10 +619,12 @@ fun AlanMainScreen(
                                 contentAlignment = Alignment.Center,
                                 modifier = Modifier
                                     .size(orbSizeDp)
-                                    .shadow(elevation = if (isOrbDockedInHeader) 4.dp else 12.dp, shape = CircleShape, clip = false)
-                                    .clip(CircleShape)
-                                    .background(glassBg)
-                                    .border(1.4.dp, glassBorderCol, CircleShape)
+                                    .alanInteractiveLiquidGlass(
+                                        highlighted = telemetry.isConnected,
+                                        cornerRadius = 21.dp,
+                                        accentBorderColor = if (telemetry.isConnected) p.emerald else p.accentGold,
+                                        onClick = { glassDockExpanded = true }
+                                    )
                                     .pointerInput(containerWidthPx, containerHeightPx, headerSlotX, headerSlotY) {
                                         detectDragGestures(
                                             onDragStart = {
@@ -649,7 +651,6 @@ fun AlanMainScreen(
                                             freePosY = (freePosY + dragAmount.y).coerceIn(marginPx, maxOrbY)
                                         }
                                     }
-                                    .clickable { glassDockExpanded = true }
                             ) {
                                 Box(
                                     contentAlignment = Alignment.Center,
@@ -729,8 +730,7 @@ fun AlanMainScreen(
                                         modifier = Modifier
                                             .size(22.dp)
                                             .clip(CircleShape)
-                                            .background(if (darkTheme) Color.White.copy(alpha = 0.14f) else p.accentGold.copy(alpha = 0.16f))
-                                            .clickable { glassDockCompact = !glassDockCompact }
+                                            .alanInteractiveLiquidGlass(cornerRadius = 11.dp, onClick = { glassDockCompact = !glassDockCompact })
                                     ) {
                                         Icon(
                                             imageVector = if (glassDockCompact) Icons.Outlined.UnfoldMore else Icons.Outlined.UnfoldLess,
@@ -745,8 +745,7 @@ fun AlanMainScreen(
                                         modifier = Modifier
                                             .size(22.dp)
                                             .clip(CircleShape)
-                                            .background(if (darkTheme) Color.White.copy(alpha = 0.14f) else p.textMuted.copy(alpha = 0.16f))
-                                            .clickable { glassDockExpanded = false }
+                                            .alanInteractiveLiquidGlass(cornerRadius = 11.dp, onClick = { glassDockExpanded = false })
                                     ) {
                                         Icon(
                                             imageVector = Icons.Outlined.Close,
@@ -774,30 +773,23 @@ fun AlanMainScreen(
                                             verticalArrangement = Arrangement.spacedBy(2.dp),
                                             modifier = Modifier
                                                 .fillMaxWidth()
-                                                .clip(RoundedCornerShape(13.dp))
-                                                .clickable { selectTab(nav.index) }
                                                 .padding(vertical = 1.dp)
                                         ) {
                                             Box(
                                                 contentAlignment = Alignment.Center,
                                                 modifier = Modifier
                                                     .size(circleSize)
-                                                    .clip(CircleShape)
-                                                    .background(
-                                                        if (selected) p.accentGold
-                                                        else if (darkTheme) Color.White.copy(alpha = 0.12f)
-                                                        else p.surfaceBg.copy(alpha = 0.92f)
-                                                    )
-                                                    .border(
-                                                        width = if (selected) 0.dp else 0.9.dp,
-                                                        color = if (selected) Color.Transparent else glassBorderCol.copy(alpha = 0.65f),
-                                                        shape = CircleShape
+                                                    .alanInteractiveLiquidGlass(
+                                                        highlighted = selected,
+                                                        cornerRadius = circleSize / 2,
+                                                        accentBorderColor = if (selected) p.accentGold else glassBorderCol,
+                                                        onClick = { selectTab(nav.index) }
                                                     )
                                             ) {
                                                 Icon(
                                                     imageVector = nav.icon,
                                                     contentDescription = nav.title,
-                                                    tint = if (selected) p.onAccent else p.textPrimary,
+                                                    tint = if (selected) p.accentGold else p.textPrimary,
                                                     modifier = Modifier.size(if (glassDockCompact) 17.dp else 18.dp)
                                                 )
                                             }
@@ -948,8 +940,7 @@ fun AlanMainScreen(
                                         modifier = Modifier
                                             .weight(1.35f)
                                             .height(42.dp)
-                                            .alanLiquidGlass(highlighted = true, cornerRadius = 13.dp, accentBorderColor = p.emerald)
-                                            .alanSpringClickable {
+                                            .alanInteractiveLiquidGlass(highlighted = true, cornerRadius = 13.dp, accentBorderColor = p.emerald) {
                                                 controller.dismissUpdatePopup()
                                                 try {
                                                     context.startActivity(

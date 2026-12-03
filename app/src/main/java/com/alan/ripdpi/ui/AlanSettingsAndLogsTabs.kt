@@ -534,7 +534,7 @@ fun RoutingAndDnsSettingsSection(
         verticalArrangement = Arrangement.spacedBy(10.dp),
         modifier = Modifier
             .fillMaxWidth()
-            .alanLiquidGlass(cornerRadius = 20.dp)
+            .alanGlassCard(cornerRadius = 20.dp)
             .padding(14.dp)
     ) {
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(7.dp)) {
@@ -613,7 +613,7 @@ fun RoutingAndDnsSettingsSection(
         verticalArrangement = Arrangement.spacedBy(10.dp),
         modifier = Modifier
             .fillMaxWidth()
-            .alanLiquidGlass(cornerRadius = 20.dp)
+            .alanGlassCard(cornerRadius = 20.dp)
             .padding(14.dp)
     ) {
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(7.dp)) {

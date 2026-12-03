@@ -3,6 +3,8 @@ package com.alan.ripdpi.core
 import android.content.Context
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
+import android.os.Build
+import android.telephony.SubscriptionManager
 import android.telephony.TelephonyManager
 import org.json.JSONArray
 import org.json.JSONObject
@@ -32,17 +34,12 @@ data class CarrierVectorStat(
 
 data class CarrierLearningSummary(
     val currentCarrier: String = "UNKNOWN",
+    val carrierDebugTag: String = "",
     val topVectors: List<String> = emptyList(),
     val bestCleanIp: String = "",
     val totalLearnedEntries: Int = 0
 )
 
-/**
- * Operator-aware auto-learning cache:
- * Remembers which (Vector + Clean IP) achieved the highest success rate and lowest latency
- * per Iranian carrier (MCI, Irancell, Rightel, TCI/WiFi, Shatel, MobinNet) so future connections
- * succeed on the very first attempt!
- */
 object AlanCarrierMemory {
     private val lock = Any()
     private val statsMap = ConcurrentHashMap<String, CarrierVectorStat>()
@@ -59,42 +56,133 @@ object AlanCarrierMemory {
         }
     }
 
-    fun detectCurrentCarrier(context: Context): String {
-        return try {
-            val cm = context.applicationContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
-            val activeNet = cm?.activeNetwork
-            val caps = if (activeNet != null) cm.getNetworkCapabilities(activeNet) else null
-
-            if (caps != null && caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) {
-                return "WIFI"
+    @Suppress("DEPRECATION")
+    private fun detectPhysicalTransport(cm: ConnectivityManager?): String {
+        if (cm == null) return "UNKNOWN"
+        try {
+            val active = cm.activeNetwork
+            val activeCaps = if (active != null) cm.getNetworkCapabilities(active) else null
+            if (activeCaps != null && !activeCaps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) {
+                if (activeCaps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) return "WIFI"
+                if (activeCaps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)) return "WIFI"
+                if (activeCaps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)) return "CELLULAR"
             }
 
-            val tm = context.applicationContext.getSystemService(Context.TELEPHONY_SERVICE) as? TelephonyManager
-            val rawOp = (tm?.networkOperatorName.orEmpty() + " " + tm?.simOperatorName.orEmpty()).lowercase(Locale.US)
-            val mccMnc = tm?.networkOperator.orEmpty()
+            // When VPN is active, inspect underlying physical networks (excluding TRANSPORT_VPN)
+            var foundWifi = false
+            var foundCell = false
+            for (net in cm.allNetworks) {
+                val c = cm.getNetworkCapabilities(net) ?: continue
+                if (c.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) continue
+                if (!c.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) continue
+                if (c.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) || c.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)) {
+                    foundWifi = true
+                } else if (c.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)) {
+                    foundCell = true
+                }
+            }
+            if (foundWifi) return "WIFI"
+            if (foundCell) return "CELLULAR"
 
-            when {
-                mccMnc == "43211" || rawOp.contains("mci") || rawOp.contains("ir-mci") || rawOp.contains("hamrah") || rawOp.contains("tci") -> "MCI"
-                mccMnc == "43235" || rawOp.contains("irancell") || rawOp.contains("mtn") -> "IRANCELL"
-                mccMnc == "43220" || rawOp.contains("rightel") || rawOp.contains("righ") -> "RIGHTEL"
-                rawOp.contains("shatel") -> "SHATEL"
-                rawOp.contains("mobin") -> "MOBINNET"
-                rawOp.contains("samantel") -> "SAMANTEL"
-                mccMnc.isNotBlank() -> "CELL_$mccMnc"
-                else -> "DEFAULT"
+            // Fallback: active VPN capabilities often mirror underlying transport on Android 10+
+            if (activeCaps != null) {
+                if (activeCaps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) return "WIFI"
+                if (activeCaps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)) return "CELLULAR"
             }
         } catch (_: Throwable) {
-            "DEFAULT"
+        }
+        return "UNKNOWN"
+    }
+
+    private fun mapMccMnc(code: String): String? {
+        return when (code.trim()) {
+            "43211" -> "MCI"
+            "43235", "43219", "43293" -> "IRANCELL"
+            "43220" -> "RIGHTEL"
+            "43208" -> "SHATEL"
+            "43240", "43212" -> "MOBINNET"
+            "43232" -> "TALIYA"
+            "43214" -> "TKC"
+            "43270" -> "TCI"
+            else -> null
         }
     }
+
+    private fun mapOperatorName(name: String): String? {
+        val low = name.trim().lowercase(Locale.ROOT)
+        if (low.isEmpty()) return null
+        return when {
+            low.contains("irancell") || low.contains("mtn") || low.contains("ایرانسل") -> "IRANCELL"
+            low.contains("mci") || low.contains("hamrah") || low.contains("ir-tci") || low.contains("همراه") -> "MCI"
+            low.contains("rightel") || low.contains("righ") || low.contains("رایتل") -> "RIGHTEL"
+            low.contains("shatel") || low.contains("شاتل") -> "SHATEL"
+            low.contains("mobin") || low.contains("مبین") -> "MOBINNET"
+            low.contains("samantel") || low.contains("سامانتل") -> "SAMANTEL"
+            low.contains("aptel") || low.contains("آپتل") -> "APTEL"
+            low.contains("hiweb") || low.contains("های وب") || low.contains("های‌وب") -> "HIWEB"
+            low.contains("mokhaberat") || low.contains("مخابرات") -> "TCI"
+            else -> null
+        }
+    }
+
+    private fun detectCarrierWithDebug(context: Context): Pair<String, String> {
+        return try {
+            val cm = context.applicationContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+            val transport = detectPhysicalTransport(cm)
+            if (transport == "WIFI") {
+                return "WIFI" to "Wi-Fi"
+            }
+
+            val baseTm = context.applicationContext.getSystemService(Context.TELEPHONY_SERVICE) as? TelephonyManager
+                ?: return "DEFAULT" to "NoTel"
+
+            // Strictly target the active MOBILE DATA SIM on Dual-SIM phones!
+            val dataSubId = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                SubscriptionManager.getDefaultDataSubscriptionId()
+            } else {
+                SubscriptionManager.INVALID_SUBSCRIPTION_ID
+            }
+            val tm = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && dataSubId != SubscriptionManager.INVALID_SUBSCRIPTION_ID) {
+                try { baseTm.createForSubscriptionId(dataSubId) } catch (_: Throwable) { baseTm }
+            } else {
+                baseTm
+            }
+
+            val netCode = tm.networkOperator.orEmpty().trim()
+            val simCode = tm.simOperator.orEmpty().trim()
+            val netName = tm.networkOperatorName.orEmpty().trim()
+            val simName = tm.simOperatorName.orEmpty().trim()
+
+            // Priority 1: Exact MCC+MNC of active data network / SIM (100% deterministic!)
+            mapMccMnc(netCode)?.let { return it to netCode }
+            mapMccMnc(simCode)?.let { return it to simCode }
+
+            // Priority 2: Individual operator display names (netName first, then simName)
+            mapOperatorName(netName)?.let { return it to netName }
+            mapOperatorName(simName)?.let { return it to simName }
+
+            if (netCode.isNotBlank()) return "CELL_$netCode" to netCode
+            if (simCode.isNotBlank()) return "CELL_$simCode" to simCode
+            "DEFAULT" to transport
+        } catch (_: Throwable) {
+            "DEFAULT" to ""
+        }
+    }
+
+    fun detectCurrentCarrier(context: Context): String = detectCarrierWithDebug(context).first
 
     fun carrierPersianLabel(key: String): String = when (key.uppercase(Locale.US)) {
         "MCI" -> "همراه اول (MCI)"
         "IRANCELL" -> "ایرانسل (MTN)"
         "RIGHTEL" -> "رایتل (Rightel)"
         "SHATEL" -> "شاتل موبایل"
-        "MOBINNET" -> "مبین‌نت"
-        "WIFI" -> "وای‌فای / مخابرات"
+        "MOBINNET" -> "مبین‌نت / های‌وب"
+        "SAMANTEL" -> "سامانتل"
+        "APTEL" -> "آپتل"
+        "HIWEB" -> "های‌وب"
+        "TALIYA" -> "تالیا"
+        "TCI" -> "مخابرات"
+        "WIFI" -> "وای‌فای (Wi-Fi)"
         else -> key
     }
 
@@ -165,7 +253,7 @@ object AlanCarrierMemory {
 
     fun getSummary(context: Context): CarrierLearningSummary {
         init(context)
-        val carrier = detectCurrentCarrier(context)
+        val (carrier, dbg) = detectCarrierWithDebug(context)
         val ranked = statsMap.values
             .filter { it.carrierKey == carrier && it.successes > 0 }
             .sortedByDescending { it.learningScore }
@@ -175,6 +263,7 @@ object AlanCarrierMemory {
         val bestIp = ranked.firstOrNull { it.cleanIp.isNotBlank() }?.cleanIp.orEmpty()
         return CarrierLearningSummary(
             currentCarrier = carrier,
+            carrierDebugTag = dbg,
             topVectors = topLabels,
             bestCleanIp = bestIp,
             totalLearnedEntries = statsMap.size

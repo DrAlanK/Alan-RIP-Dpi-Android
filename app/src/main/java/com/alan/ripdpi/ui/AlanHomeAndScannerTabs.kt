@@ -324,12 +324,12 @@ fun HomeTabScreen(
                         horizontalArrangement = Arrangement.spacedBy(4.dp),
                         modifier = Modifier
                             .height(34.dp)
-                            .alanLiquidGlass(
+                            .alanInteractiveLiquidGlass(
                                 highlighted = telemetry.pingMs > 0,
                                 cornerRadius = 11.dp,
-                                accentBorderColor = if (telemetry.pingMs in 1..300) p.emerald else p.accentGold
+                                accentBorderColor = if (telemetry.pingMs in 1..300) p.emerald else p.accentGold,
+                                onClick = { onPingActiveTarget() }
                             )
-                            .alanSpringClickable { onPingActiveTarget() }
                             .padding(horizontal = 9.dp)
                     ) {
                         Icon(
@@ -455,7 +455,7 @@ fun HomeTabScreen(
                         verticalArrangement = Arrangement.spacedBy(6.dp),
                         modifier = Modifier
                             .weight(1f)
-                            .alanLiquidGlass(cornerRadius = 20.dp)
+                            .alanGlassCard(cornerRadius = 20.dp)
                             .clickable { showAutoLocationSheet = true }
                             .padding(horizontal = 13.dp, vertical = if (compact) 9.dp else 11.dp)
                     ) {
@@ -497,7 +497,7 @@ fun HomeTabScreen(
                         verticalArrangement = Arrangement.spacedBy(6.dp),
                         modifier = Modifier
                             .weight(1f)
-                            .alanLiquidGlass(cornerRadius = 20.dp)
+                            .alanGlassCard(cornerRadius = 20.dp)
                             .clickable { showManualServerPicker = true }
                             .padding(horizontal = 13.dp, vertical = if (compact) 9.dp else 11.dp)
                     ) {
@@ -554,8 +554,8 @@ fun HomeTabScreen(
                         horizontalArrangement = Arrangement.SpaceBetween,
                         modifier = Modifier
                             .weight(1.1f)
-                            .alanLiquidGlass(cornerRadius = 16.dp)
-                            .clickable { onOpenDohScanner() }
+                            .alanGlassCard(cornerRadius = 16.dp)
+                            .alanSpringClickable { onOpenDohScanner() }
                             .padding(horizontal = 12.dp, vertical = 9.dp)
                     ) {
                         Row(
@@ -583,8 +583,8 @@ fun HomeTabScreen(
                         horizontalArrangement = Arrangement.SpaceBetween,
                         modifier = Modifier
                             .weight(1f)
-                            .alanLiquidGlass(cornerRadius = 16.dp)
-                            .clickable { onOpenSplitTunnelDialog() }
+                            .alanGlassCard(cornerRadius = 16.dp)
+                            .alanSpringClickable { onOpenSplitTunnelDialog() }
                             .padding(horizontal = 12.dp, vertical = 9.dp)
                     ) {
                         Row(
@@ -1242,12 +1242,12 @@ fun ScannerTabScreen(
             }
         }
 
-        // Main Scanner Control Pod (Liquid Glass shell + Neumorphic inset inputs & Neumorphic Scan button)
+        // Main Scanner Control Pod (Tactile Neumorphism shell)
         Column(
             verticalArrangement = Arrangement.spacedBy(8.dp),
             modifier = Modifier
                 .fillMaxWidth()
-                .alanLiquidGlass(cornerRadius = 18.dp)
+                .alanGlassCard(cornerRadius = 18.dp)
                 .padding(horizontal = 12.dp, vertical = 10.dp)
         ) {
             when (scopeMode) {
@@ -1731,13 +1731,24 @@ fun ScannerTabScreen(
                                 .weight(1.25f)
                                 .height(35.dp)
                                 .then(
-                                    if (isThisConnected) Modifier.alanNeuInset(cornerRadius = 10.dp, accented = true)
-                                    else Modifier.alanLiquidGlass(highlighted = !cardsLocked, cornerRadius = 10.dp)
+                                    if (isThisConnected) {
+                                        Modifier
+                                            .alanNeuInset(cornerRadius = 10.dp, accented = true)
+                                            .alanSpringClickable(enabled = !cardsLocked) {
+                                                localConnectLock = true
+                                                onApplyVectorAndConnect(row.itemId, row.targetIndex, row.endpoint)
+                                            }
+                                    } else {
+                                        Modifier.alanInteractiveLiquidGlass(
+                                            highlighted = !cardsLocked,
+                                            cornerRadius = 10.dp,
+                                            enabled = !cardsLocked
+                                        ) {
+                                            localConnectLock = true
+                                            onApplyVectorAndConnect(row.itemId, row.targetIndex, row.endpoint)
+                                        }
+                                    }
                                 )
-                                .alanSpringClickable(enabled = !cardsLocked) {
-                                    localConnectLock = true
-                                    onApplyVectorAndConnect(row.itemId, row.targetIndex, row.endpoint)
-                                }
                         ) {
                             Text(
                                 text = when {
