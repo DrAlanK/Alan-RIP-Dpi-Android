@@ -415,7 +415,12 @@ class AlanVpnService : VpnService() {
         }
     }
 
+    @Volatile private var lastRenderedNotifKey: String = ""
+
     fun updateNotificationLive(profileTitle: String, vectorLabel: String, speedLine: String) {
+        val key = "$profileTitle|$vectorLabel|$speedLine"
+        if (key == lastRenderedNotifKey) return
+        lastRenderedNotifKey = key
         lastNotifSpeedLine = speedLine
         updateNotificationSummary(profileTitle, vectorLabel)
     }

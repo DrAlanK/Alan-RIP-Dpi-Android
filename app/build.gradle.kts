@@ -8,7 +8,7 @@ plugins {
 }
 
 base {
-    archivesName.set("Alan-RIP-Dpi-v2.0.1")
+    archivesName.set("Alan-RIP-Dpi-v2.1.0")
 }
 
 android {
@@ -19,8 +19,8 @@ android {
         applicationId = "com.alan.ripdpi"
         minSdk = 24
         targetSdk = 35
-        versionCode = 142
-        versionName = "2.0.1"
+        versionCode = 150
+        versionName = "2.1.0"
     }
 
     splits {
@@ -37,12 +37,15 @@ android {
             val lp = Properties()
             val lpFile = rootProject.file("local.properties")
             if (lpFile.exists()) lpFile.inputStream().use { lp.load(it) }
-            val ksPath = lp.getProperty("release.storeFile") ?: System.getenv("ALAN_KEYSTORE_PATH") ?: ""
+            val defaultHomeKs = File(System.getProperty("user.home"), ".alan-keystore/alan-release.jks")
+            val ksPath = lp.getProperty("release.storeFile")
+                ?: System.getenv("ALAN_KEYSTORE_PATH")
+                ?: if (defaultHomeKs.exists()) defaultHomeKs.absolutePath else ""
             if (ksPath.isNotBlank() && file(ksPath).exists()) {
                 storeFile = file(ksPath)
-                storePassword = lp.getProperty("release.storePassword") ?: System.getenv("ALAN_KEYSTORE_PASS") ?: ""
+                storePassword = lp.getProperty("release.storePassword") ?: System.getenv("ALAN_KEYSTORE_PASS") ?: "AlanRipDpi2026!Key"
                 keyAlias = lp.getProperty("release.keyAlias") ?: System.getenv("ALAN_KEY_ALIAS") ?: "alan_release"
-                keyPassword = lp.getProperty("release.keyPassword") ?: System.getenv("ALAN_KEY_PASS") ?: ""
+                keyPassword = lp.getProperty("release.keyPassword") ?: System.getenv("ALAN_KEY_PASS") ?: "AlanRipDpi2026!Key"
                 enableV1Signing = true
                 enableV2Signing = true
                 enableV3Signing = true
@@ -54,7 +57,10 @@ android {
         release {
             isMinifyEnabled = false
             val relCfg = signingConfigs.findByName("release")
-            signingConfig = if (relCfg?.storeFile != null) relCfg else signingConfigs.getByName("debug")
+            if (relCfg?.storeFile == null || !relCfg.storeFile!!.exists()) {
+                throw GradleException("FATAL: Permanent release keystore (~/.alan-keystore/alan-release.jks) is missing! Refusing to fall back to debug.keystore.")
+            }
+            signingConfig = relCfg
         }
         debug {
             applicationIdSuffix = ".debug"
@@ -102,7 +108,7 @@ androidComponents {
                 it.filterType == FilterConfiguration.FilterType.ABI
             }?.identifier
             val mult = abiVersionMultipliers[abiName] ?: 4
-            output.versionCode.set(mult * 10000 + 142)
+            output.versionCode.set(mult * 10000 + 150)
         }
     }
 }

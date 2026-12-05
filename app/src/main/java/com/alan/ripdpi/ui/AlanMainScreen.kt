@@ -557,7 +557,8 @@ fun AlanMainScreen(
                                 onPatchSettings = { controller.updateSettings(it) },
                                 onImportBypassFile = { targetType, rawText, replaceExisting ->
                                     controller.importBypassListFromText(targetType, rawText, replaceExisting)
-                                }
+                                },
+                                onClearDnsCache = { controller.clearDnsCache() }
                             )
                             6 -> LogsTabScreen(
                                 logs = logs,

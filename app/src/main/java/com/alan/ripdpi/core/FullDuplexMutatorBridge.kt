@@ -68,6 +68,12 @@ class FullDuplexMutatorBridge(
             }
         }
 
+        fun clearDnsCache(): Int {
+            val n = dohResolutionCache.size
+            dohResolutionCache.clear()
+            return n
+        }
+
         fun trimGlobalCaches(): Int {
             var freed = 0
             while (bufferPool.size > 4) {

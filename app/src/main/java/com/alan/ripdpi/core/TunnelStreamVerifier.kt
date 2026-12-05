@@ -80,7 +80,7 @@ object TunnelStreamVerifier {
         host: String,
         port: Int,
         attempts: Int = 2,
-        timeoutMs: Int = 1600,
+        timeoutMs: Int = 1100,
         protectSocket: ((Socket) -> Boolean)? = null
     ): Long {
         var bestRtt = Long.MAX_VALUE
@@ -123,7 +123,7 @@ object TunnelStreamVerifier {
         }
     }
 
-    fun fastProbe(httpPort: Int, timeoutMs: Long = 3400L): ProbeVerdict {
+    fun fastProbe(httpPort: Int, timeoutMs: Long = 2400L): ProbeVerdict {
         val client = buildIsolatedProxyClient(httpPort, timeoutMs, keepAliveConnections = 1)
         try {
             for (u in listOf("http://cp.cloudflare.com/generate_204", "http://connectivitycheck.gstatic.com/generate_204", "https://www.gstatic.com/generate_204")) {
@@ -498,7 +498,7 @@ object TunnelStreamVerifier {
         }
     }
 
-    fun probeTunnelAndGeo(httpPort: Int, timeoutMs: Long = 3200L, fetchGeo: Boolean = true): LaneGeoPingResult {
+    fun probeTunnelAndGeo(httpPort: Int, timeoutMs: Long = 2400L, fetchGeo: Boolean = true): LaneGeoPingResult {
         val client = okhttp3.OkHttpClient.Builder()
             .proxy(java.net.Proxy(java.net.Proxy.Type.HTTP, java.net.InetSocketAddress("127.0.0.1", httpPort)))
             .connectTimeout(timeoutMs, java.util.concurrent.TimeUnit.MILLISECONDS)
@@ -596,7 +596,7 @@ object TunnelStreamVerifier {
         val reason: String
     )
 
-    fun measureSustainedDownloadKbps(httpPort: Int, timeoutMs: Long = 5200L): DownloadCheckResult {
+    fun measureSustainedDownloadKbps(httpPort: Int, timeoutMs: Long = 3800L): DownloadCheckResult {
         val urls = listOf(
             "https://speed.cloudflare.com/__down?bytes=163840",
             "https://www.gstatic.com/webp/gallery/4.webp"
@@ -646,7 +646,7 @@ object TunnelStreamVerifier {
         }
     }
 
-    fun measureAccurateUploadKbps(httpPort: Int, timeoutMs: Long = 5600L): UploadCheckResult {
+    fun measureAccurateUploadKbps(httpPort: Int, timeoutMs: Long = 4000L): UploadCheckResult {
         val urls = listOf(
             "https://speed.cloudflare.com/__up",
             "https://postman-echo.com/post"

@@ -330,7 +330,8 @@ fun GeneralSettingsScreen(
 fun XraySettingsScreen(
     settings: EngineSettings,
     onPatchSettings: (Map<String, Any>) -> Unit,
-    onImportBypassFile: (targetType: String, rawText: String, replaceExisting: Boolean) -> Int = { _, _, _ -> 0 }
+    onImportBypassFile: (targetType: String, rawText: String, replaceExisting: Boolean) -> Int = { _, _, _ -> 0 },
+    onClearDnsCache: () -> Int = { 0 }
 ) {
     val p = LocalAlanPalette.current
     var strideText by remember(settings.forwardStrideBytes) { mutableStateOf(settings.forwardStrideBytes.toString()) }
@@ -426,7 +427,8 @@ fun XraySettingsScreen(
             RoutingAndDnsSettingsSection(
             settings = settings,
             onPatchSettings = onPatchSettings,
-            onImportBypassFile = onImportBypassFile
+            onImportBypassFile = onImportBypassFile,
+            onClearDnsCache = onClearDnsCache
         )
 
         Box(
@@ -504,7 +506,8 @@ private fun CleanSwitchItem(
 fun RoutingAndDnsSettingsSection(
     settings: EngineSettings,
     onPatchSettings: (Map<String, Any>) -> Unit,
-    onImportBypassFile: (targetType: String, rawText: String, replaceExisting: Boolean) -> Int
+    onImportBypassFile: (targetType: String, rawText: String, replaceExisting: Boolean) -> Int,
+    onClearDnsCache: () -> Int = { 0 }
 ) {
     val p = LocalAlanPalette.current
     val context = LocalContext.current
@@ -588,24 +591,38 @@ fun RoutingAndDnsSettingsSection(
             AlanPillSwitch(checked = settings.disableDnsCache, onCheckedChange = { onPatchSettings(mapOf("disableDnsCache" to it)) })
         }
 
-        Box(
-            contentAlignment = Alignment.Center,
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(38.dp)
-                .alanGlassCard(highlighted = true, cornerRadius = 11.dp)
-                .clickable {
-                    onPatchSettings(
-                        mapOf(
-                            "remoteDns" to remoteDns.trim().ifBlank { "1.1.1.1" },
-                            "domesticDns" to domesticDns.trim().ifBlank { "178.22.122.100" },
-                            "fallbackDns" to fallbackDns.trim().ifBlank { "8.8.8.8" }
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+            Box(
+                contentAlignment = Alignment.Center,
+                modifier = Modifier
+                    .weight(1.2f)
+                    .height(38.dp)
+                    .alanInteractiveLiquidGlass(highlighted = true, cornerRadius = 11.dp, accentBorderColor = p.emerald) {
+                        onPatchSettings(
+                            mapOf(
+                                "remoteDns" to remoteDns.trim().ifBlank { "1.1.1.1" },
+                                "domesticDns" to domesticDns.trim().ifBlank { "178.22.122.100" },
+                                "fallbackDns" to fallbackDns.trim().ifBlank { "8.8.8.8" }
+                            )
                         )
-                    )
-                    routingFeedback = "✅ تنظیمات DNS ذخیره شد."
-                }
-        ) {
-            Text("ذخیره سرورهای DNS", color = p.emerald, fontWeight = FontWeight.ExtraBold, fontSize = 12.sp)
+                        routingFeedback = "✅ تنظیمات DNS ذخیره شد."
+                    }
+            ) {
+                Text("ذخیره سرورهای DNS", color = p.emerald, fontWeight = FontWeight.ExtraBold, fontSize = 11.5.sp)
+            }
+            Box(
+                contentAlignment = Alignment.Center,
+                modifier = Modifier
+                    .weight(1f)
+                    .height(38.dp)
+                    .alanGlassCard(cornerRadius = 11.dp)
+                    .alanSpringClickable {
+                        val cleared = onClearDnsCache()
+                        routingFeedback = "🧹 کش DNS پاکسازی شد ($cleared مورد)."
+                    }
+            ) {
+                Text("پاکسازی کش DNS", color = p.accentGold, fontWeight = FontWeight.ExtraBold, fontSize = 11.sp)
+            }
         }
     }
 

@@ -164,6 +164,24 @@ object UriConfigCodec {
             .put("fc00::/7")
             .put("fe80::/10")
 
+        // Always force Telegram MTProto data centers through proxy so Telegram updates instantly
+        rules.put(
+            JSONObject().apply {
+                put("type", "field")
+                put(
+                    "ip",
+                    JSONArray()
+                        .put("149.154.160.0/20")
+                        .put("91.108.4.0/22")
+                        .put("91.108.8.0/22")
+                        .put("91.108.12.0/22")
+                        .put("91.108.16.0/22")
+                        .put("91.108.56.0/22")
+                )
+                put("outboundTag", "proxy")
+            }
+        )
+
         if (!settings.routingMode.equals("global", ignoreCase = true)) {
             rules.put(
                 JSONObject().apply {

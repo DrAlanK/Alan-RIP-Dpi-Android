@@ -444,6 +444,7 @@ interface AlanEngineController {
 
     fun dismissUpdatePopup() {}
     fun pingActiveTarget() {}
+    fun clearDnsCache(): Int = 0
     fun setAppForeground(inForeground: Boolean) {}
 }
 

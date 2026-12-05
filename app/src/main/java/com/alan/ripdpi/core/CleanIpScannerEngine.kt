@@ -344,7 +344,7 @@ class CleanIpScannerEngine(context: Context) {
         resolveUnpoisonedIpv4Blocking(domain, 1800).ifEmpty { null }
     }
 
-    fun fastTcpPingBlocking(ipOrHost: String, port: Int = 443, timeoutMs: Int = 1300): Int {
+    fun fastTcpPingBlocking(ipOrHost: String, port: Int = 443, timeoutMs: Int = 950): Int {
         val resolved = resolveUnpoisonedIpv4Blocking(ipOrHost, 1200)
         if (resolved.isEmpty()) return -1
         val sock = createProtectedRawSocket()
@@ -800,7 +800,7 @@ class CleanIpScannerEngine(context: Context) {
         }
     }
 
-    suspend fun quickFindBestCleanIps(port: Int = 443, neededCount: Int = 3, sampleCount: Int = 40): List<CleanIpHit> =
+    suspend fun quickFindBestCleanIps(port: Int = 443, neededCount: Int = 3, sampleCount: Int = 64): List<CleanIpHit> =
         withContext(Dispatchers.IO) {
         val seedIps = listOf(
             "172.64.154.14", "172.64.154.88", "172.64.155.42", "172.64.148.65",
@@ -846,68 +846,105 @@ class CleanIpScannerEngine(context: Context) {
         }
 
     fun buildProfileWithCleanIp(
-        original: ProfileItem,
-        cleanHit: CleanIpHit,
-        cloneTagIndex: Int = 0
+        base: ProfileItem,
+        hit: CleanIpHit,
+        cloneIndex: Int = 0
     ): ProfileItem? {
-        val spec = UriConfigCodec.parseFullConfig(original.uri) ?: return null
-        val edgeDomain = listOf(
-            original.originalHost,
-            spec.sni,
-            spec.hostHeader,
-            spec.address,
-            original.sni
-        ).firstOrNull { cand ->
-            val t = cand.trim()
-            t.isNotEmpty() && !t.all { it.isDigit() || it == '.' }
-        } ?: spec.sni.ifBlank { spec.hostHeader.ifBlank { spec.address } }
+        val rawUri = base.uri.trim()
+        if (rawUri.isBlank()) return null
+        val cleanIp = hit.ip.trim()
+        if (cleanIp.isBlank()) return null
+        val origHost = base.originalHost.ifBlank { base.host }.trim()
+        val targetPort = if (base.port in CF_COMPATIBLE_PORTS) base.port else hit.port.takeIf { it > 0 } ?: 443
+        val suffix = if (cloneIndex > 0) " • CF#$cloneIndex (${hit.latencyMs}ms)" else " • CF (${hit.latencyMs}ms)"
+        val cleanBaseName = base.name.replace(Regex("""\s*•\s*CF(?:#\d+)?\s*\([^)]*\)"""), "").trim()
+        val newName = "$cleanBaseName$suffix"
 
-        val coloTag = cleanHit.colo.ifBlank { "CF" }
-        val baseTitle = original.name
-            .substringBefore("[⚡")
-            .substringBefore("[Edge-")
-            .trim()
-        val newTitle = if (cloneTagIndex > 0) {
-            "$baseTitle [Edge-$cloneTagIndex | ${cleanHit.latencyMs}ms]"
-        } else {
-            "$baseTitle [⚡$coloTag]"
-        }
+        return try {
+            val newUri: String = when {
+                rawUri.startsWith("vmess://", ignoreCase = true) -> {
+                    val b64 = rawUri.substring(8).trim()
+                    val decoded = String(android.util.Base64.decode(b64, android.util.Base64.DEFAULT), Charsets.UTF_8)
+                    val j = JSONObject(decoded)
+                    val prevAdd = j.optString("add", origHost).trim()
+                    val prevHost = j.optString("host", "").trim()
+                    val prevSni = j.optString("sni", "").trim()
+                    // Preserve original domain in host/sni before replacing add with Clean IP (critical for Nova/custom CDN!)
+                    if (prevHost.isBlank() && prevAdd.isNotBlank() && !prevAdd.all { it.isDigit() || it == '.' }) {
+                        j.put("host", prevAdd)
+                    }
+                    if (prevSni.isBlank() && (prevHost.isNotBlank() || (prevAdd.isNotBlank() && !prevAdd.all { it.isDigit() || it == '.' }))) {
+                        j.put("sni", prevHost.ifBlank { prevAdd })
+                    }
+                    j.put("add", cleanIp)
+                    j.put("port", targetPort)
+                    j.put("ps", newName)
+                    "vmess://" + android.util.Base64.encodeToString(j.toString().toByteArray(Charsets.UTF_8), android.util.Base64.NO_WRAP)
+                }
+                rawUri.contains("://") && rawUri.contains("@") -> {
+                    val scheme = rawUri.substringBefore("://")
+                    val afterScheme = rawUri.substringAfter("://")
+                    val userInfo = afterScheme.substringBefore("@")
+                    val hostAndRest = afterScheme.substringAfter("@")
+                    val hostPortPart = hostAndRest.substringBefore("?").substringBefore("#")
+                    val queryPart = if (hostAndRest.contains("?")) hostAndRest.substringAfter("?").substringBefore("#") else ""
+                    val oldHostOnly = hostPortPart.substringBeforeLast(":").removePrefix("[").removeSuffix("]").trim().ifBlank { origHost }
 
-        val updatedSpec = spec.copy(
-            name = newTitle,
-            address = cleanHit.ip,
-            port = if (original.port in 1..65535) original.port else cleanHit.port,
-            hostHeader = spec.hostHeader.ifBlank { edgeDomain },
-            sni = if (spec.security.equals("tls", true) || spec.security.equals("reality", true)) {
-                spec.sni.ifBlank { edgeDomain }
-            } else {
-                spec.sni
+                    val params = LinkedHashMap<String, String>()
+                    if (queryPart.isNotBlank()) {
+                        queryPart.split("&").forEach { kv ->
+                            if (kv.isNotBlank()) {
+                                val k = kv.substringBefore("=").trim()
+                                val v = kv.substringAfter("=", "")
+                                if (k.isNotEmpty()) params[k] = v
+                            }
+                        }
+                    }
+                    // Preserve original domain in sni and host if missing (fixes Nova & custom CDN configs!)
+                    val isOldDomain = oldHostOnly.isNotBlank() && !oldHostOnly.all { it.isDigit() || it == '.' } && !oldHostOnly.contains(":")
+                    val existingHost = params["host"].orEmpty().trim()
+                    val existingSni = params["sni"].orEmpty().trim()
+                    if (existingHost.isBlank() && isOldDomain) {
+                        params["host"] = oldHostOnly
+                    }
+                    if (existingSni.isBlank() && (existingHost.isNotBlank() || isOldDomain)) {
+                        params["sni"] = existingHost.ifBlank { oldHostOnly }
+                    }
+
+                    val newQuery = params.entries.joinToString("&") { (k, v) -> "$k=$v" }
+                    val encodedName = java.net.URLEncoder.encode(newName, "UTF-8").replace("+", "%20")
+                    val ipFormatted = if (cleanIp.contains(":")) "[$cleanIp]" else cleanIp
+                    buildString {
+                        append(scheme).append("://").append(userInfo).append("@")
+                        append(ipFormatted).append(":").append(targetPort)
+                        if (newQuery.isNotBlank()) append("?").append(newQuery)
+                        append("#").append(encodedName)
+                    }
+                }
+                else -> return null
             }
-        )
 
-        val rebuiltUri = UriConfigCodec.buildUriFromFullSpec(updatedSpec)
-        if (rebuiltUri.isBlank()) return null
-        val parsed = UriConfigCodec.parseUriToProfileItem(rebuiltUri) ?: return null
-        val country = if (original.countryCode != "UN") {
-            CountryPaletteRegistry.resolveByCode(original.countryCode)
-        } else {
-            CountryPaletteRegistry.detectCountry(newTitle, edgeDomain, edgeDomain)
+            val newUid = if (cloneIndex > 0) {
+                "${base.uid.take(18)}_cf_${cleanIp.replace('.', '_')}_${cloneIndex}_${System.nanoTime() and 0xFFFF}"
+            } else {
+                base.uid
+            }
+
+            base.copy(
+                uid = newUid,
+                name = newName,
+                uri = newUri,
+                host = cleanIp,
+                originalHost = origHost.ifBlank { base.host },
+                port = targetPort,
+                sni = base.sni.ifBlank { origHost },
+                pingMs = hit.latencyMs,
+                status = "ONLINE",
+                isSelected = false
+            )
+        } catch (_: Throwable) {
+            null
         }
-
-        return parsed.copy(
-            originalHost = edgeDomain.ifBlank { original.originalHost },
-            sni = updatedSpec.sni.ifBlank { edgeDomain },
-            pingMs = cleanHit.latencyMs,
-            status = "VERIFIED",
-            preferredVectorId = original.preferredVectorId,
-            cachedVectorId = original.cachedVectorId,
-            countryCode = country.code,
-            countryName = country.nameFa,
-            flagEmoji = country.flagEmoji,
-            flagStripeColors = country.stripeColors,
-            accentPrimaryColor = country.accentPrimary,
-            accentSecondaryColor = country.accentSecondary
-        )
     }
 
     private fun extractColo(resp: String): String {

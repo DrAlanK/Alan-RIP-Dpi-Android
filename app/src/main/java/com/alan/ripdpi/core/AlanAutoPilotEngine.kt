@@ -233,7 +233,7 @@ class AlanAutoPilotEngine private constructor(context: Context) : AlanEngineCont
         startSelfHealingWatchdog()
         startMemoryLeakGuard()
         triggerInstantGeoLocationProbes(_profiles.value.filter { it.countryCode == "UN" }, allowMicroTunnelForCdn = false)
-        scope.launch { delay(250L); appendLog("[Alan-RIP-Dpi v2.0.1] Core Ready (${xrayCoreManager.getXrayVersion()})") }
+        scope.launch { delay(250L); appendLog("[Alan-RIP-Dpi v2.1.0] Core Ready (${xrayCoreManager.getXrayVersion()})") }
     }
 
     fun bindVpnPermissionRequester(requester: ((() -> Unit) -> Unit)?) {
@@ -307,6 +307,7 @@ class AlanAutoPilotEngine private constructor(context: Context) : AlanEngineCont
     }
 
     override fun reconnectActiveTunnel() {
+        FullDuplexMutatorBridge.clearDnsCache()
         appendLog("[Control] درخواست اتصال مجدد...")
         disconnectTunnel()
         scope.launch {
@@ -406,6 +407,10 @@ class AlanAutoPilotEngine private constructor(context: Context) : AlanEngineCont
     }
 
     override fun selectConfig(index: Int) {
+        selectConfigInternal(index, autoReconnectIfConnected = true)
+    }
+
+    private fun selectConfigInternal(index: Int, autoReconnectIfConnected: Boolean) {
         val list = _profiles.value
         if (index !in list.indices) return
         _selectedIndex.value = index
@@ -437,8 +442,8 @@ class AlanAutoPilotEngine private constructor(context: Context) : AlanEngineCont
                 accentSecondaryColor = chosen.accentSecondaryColor
             )
         }
-        appendLog("[Profile] کانفیگ شخصی انتخاب و ذخیره شد: '${chosen.name}' (${chosen.protocol} • ${chosen.host}:${chosen.port})")
-        if (_engineState.value == EngineState.CONNECTED) {
+        appendLog("[Profile] کانفیگ انتخاب و ذخیره شد: '${chosen.name}' (${chosen.protocol} • ${chosen.host}:${chosen.port})")
+        if (autoReconnectIfConnected && _engineState.value == EngineState.CONNECTED) {
             startManualConnect(index)
         }
     }
@@ -1217,7 +1222,8 @@ class AlanAutoPilotEngine private constructor(context: Context) : AlanEngineCont
             _profiles.value = list
             saveRepositoryToDisk()
         }
-        selectConfig(targetIndex)
+        // CRITICAL: Never trigger autoReconnect inside selectConfigInternal (eliminates StackOverflowError crash!)
+        selectConfigInternal(targetIndex, autoReconnectIfConnected = false)
         startSmartConnect()
     }
 
@@ -1522,7 +1528,7 @@ class AlanAutoPilotEngine private constructor(context: Context) : AlanEngineCont
                     val fresh = generated.filter { existingUris.add(it.uri) }
                     currentList.addAll(0, fresh)
                     _profiles.value = currentList
-                    selectConfig(0)
+                    selectConfigInternal(0, autoReconnectIfConnected = false)
                     saveRepositoryToDisk()
                     appendLog("Created ${fresh.size} Clean-IP clone(s) across ${targetIdxList.size} config(s).")
                 }
@@ -1538,7 +1544,7 @@ class AlanAutoPilotEngine private constructor(context: Context) : AlanEngineCont
                 }
                 if (replacedCount > 0) {
                     _profiles.value = currentList
-                    selectConfig(_selectedIndex.value.coerceAtLeast(0))
+                    selectConfigInternal(_selectedIndex.value.coerceAtLeast(0), autoReconnectIfConnected = false)
                     saveRepositoryToDisk()
                     appendLog("Injected Clean IP onto $replacedCount config(s).")
                 }
@@ -1571,7 +1577,7 @@ class AlanAutoPilotEngine private constructor(context: Context) : AlanEngineCont
                 val insertAt = (profileIndex + 1).coerceAtMost(updated.size)
                 updated.addAll(insertAt, clones)
                 _profiles.value = updated
-                selectConfig(insertAt)
+                selectConfigInternal(insertAt, autoReconnectIfConnected = false)
                 saveRepositoryToDisk()
                 appendLog("Cloned '${target.name}' with ${clones.size} Clean Cloudflare IP(s).")
             }
@@ -1641,7 +1647,7 @@ class AlanAutoPilotEngine private constructor(context: Context) : AlanEngineCont
                             if (!isActive) break
                             val (origIdx, prof) = pair
 
-                            val reachableEps: List<String> = if (useCleanIp && cleanIpEngine.isCloudflareEdgeProfile(prof)) {
+                            val reachableEps: List<String> = if (useCleanIp) {
                                 resolveCandidateEndpointsForNode(
                                     node = prof,
                                     gen = myGen,
@@ -1773,6 +1779,7 @@ class AlanAutoPilotEngine private constructor(context: Context) : AlanEngineCont
                                             "${prof.name} [${vec.vectorId}]"
                                         }
                                         val shownEndpoint = if (useCleanIp) "$activeEp:${prof.port}" else "${prof.host}:${prof.port}"
+                                        AlanCarrierMemory.recordSuccess(appContext, vec.vectorId, finalRtt, if (useCleanIp) activeEp else "")
 
                                         collected.add(
                                             ScanResultRow(
@@ -3173,8 +3180,13 @@ class AlanAutoPilotEngine private constructor(context: Context) : AlanEngineCont
 
 
 
-    private fun nowTime(): String =
-        java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.US).format(java.util.Date())
+    private fun nowTime(): String {
+        val cal = java.util.Calendar.getInstance()
+        val h = cal.get(java.util.Calendar.HOUR_OF_DAY)
+        val m = cal.get(java.util.Calendar.MINUTE)
+        val s = cal.get(java.util.Calendar.SECOND)
+        return "%02d:%02d:%02d".format(Locale.US, h, m, s)
+    }
 
     private fun startManualConnect(index: Int) {
         val item = _profiles.value.getOrNull(index) ?: return
@@ -4517,9 +4529,9 @@ class AlanAutoPilotEngine private constructor(context: Context) : AlanEngineCont
                 val isConn = _engineState.value == EngineState.CONNECTED
                 val inFg = appInForeground.get()
                 val sleepMs = when {
-                    !isConn -> 5000L
+                    !isConn -> 6000L
                     inFg -> 1500L
-                    else -> 4000L
+                    else -> 8000L
                 }
                 delay(sleepMs)
                 if (_engineState.value != EngineState.CONNECTED) continue
@@ -5662,6 +5674,18 @@ class AlanAutoPilotEngine private constructor(context: Context) : AlanEngineCont
         appInForeground.set(inForeground)
     }
 
+
+    override fun clearDnsCache(): Int {
+        val clearedBridge = FullDuplexMutatorBridge.clearDnsCache()
+        val swept = try { liveBridge?.sweepDeadSockets() ?: 0 } catch (_: Throwable) { 0 }
+        try {
+            // Clear JVM InetAddress cache hints if accessible without reflection warnings
+            System.setProperty("networkaddress.cache.ttl", "30")
+            System.setProperty("networkaddress.cache.negative.ttl", "0")
+        } catch (_: Throwable) {}
+        appendLog("[DNS] کش DNS پاکسازی شد (DoH=$clearedBridge • سوکت مرده=$swept)")
+        return clearedBridge + swept
+    }
 
     override fun pingActiveTarget() {
         scope.launch(Dispatchers.IO) {
