@@ -1,5 +1,8 @@
 package com.alan.ripdpi.core
 
+import com.alan.ripdpi.ui.CloudRepoSpeedRow
+import com.alan.ripdpi.ui.CloudRepoSpeedUiState
+
 import android.content.ClipboardManager
 import android.content.Context
 import android.net.ConnectivityManager
@@ -157,6 +160,11 @@ class AlanAutoPilotEngine private constructor(context: Context) : AlanEngineCont
     override val hardwareHealth: StateFlow<HardwareHealthSnapshot> = _hardwareHealth.asStateFlow()
     private val _appUpdateInfo = MutableStateFlow(AppUpdateInfo())
     override val appUpdateInfo: StateFlow<AppUpdateInfo> = _appUpdateInfo.asStateFlow()
+    private val _cloudRepoSpeedRows = MutableStateFlow<List<CloudRepoSpeedRow>>(emptyList())
+    override val cloudRepoSpeedRows: StateFlow<List<CloudRepoSpeedRow>> = _cloudRepoSpeedRows.asStateFlow()
+    private val _cloudRepoSpeedState = MutableStateFlow(CloudRepoSpeedUiState())
+    override val cloudRepoSpeedState: StateFlow<CloudRepoSpeedUiState> = _cloudRepoSpeedState.asStateFlow()
+    private var cloudRepoSpeedJob: Job? = null
     private val appInForeground = AtomicBoolean(true)
     private val _logs = MutableStateFlow<List<String>>(emptyList())
     override val logs: StateFlow<List<String>> = _logs.asStateFlow()
@@ -233,7 +241,7 @@ class AlanAutoPilotEngine private constructor(context: Context) : AlanEngineCont
         startSelfHealingWatchdog()
         startMemoryLeakGuard()
         triggerInstantGeoLocationProbes(_profiles.value.filter { it.countryCode == "UN" }, allowMicroTunnelForCdn = false)
-        scope.launch { delay(250L); appendLog("[Alan-RIP-Dpi v2.2.0] Core Ready (${xrayCoreManager.getXrayVersion()})") }
+        scope.launch { delay(250L); appendLog("[Alan-RIP-Dpi v2.3.0] Core Ready (${xrayCoreManager.getXrayVersion()})") }
     }
 
     fun bindVpnPermissionRequester(requester: ((() -> Unit) -> Unit)?) {
@@ -1090,6 +1098,7 @@ class AlanAutoPilotEngine private constructor(context: Context) : AlanEngineCont
                 "subnetsRepoUrl" -> cur = cur.copy(subnetsRepoUrl = v.toString())
                 "autoCleanIpForCf" -> cur = cur.copy(autoCleanIpForCf = v as? Boolean ?: cur.autoCleanIpForCf)
                 "preferredAutoCountry" -> cur = cur.copy(preferredAutoCountry = v.toString())
+                "preferredAutoTransport" -> cur = cur.copy(preferredAutoTransport = v.toString())
                 "autoRenameOnScan" -> cur = cur.copy(autoRenameOnScan = v as? Boolean ?: cur.autoRenameOnScan)
                 "tunnelMode" -> cur = cur.copy(tunnelMode = v.toString())
                 "activeDohUrl" -> cur = cur.copy(activeDohUrl = v.toString())
@@ -1429,7 +1438,7 @@ class AlanAutoPilotEngine private constructor(context: Context) : AlanEngineCont
     override fun refreshSubnetsFromGithub() {
         scope.launch {
             _cleanIpState.update { it.copy(summary = "در حال دریافت ساب‌نت‌ها از گیت‌هاب...") }
-            val list = cleanIpEngine.fetchSubnetsFromGithub(_settings.value.subnetsRepoUrl)
+            val list = cleanIpEngine.fetchCategorizedSubnetsFromGithub(_settings.value.subnetsRepoUrl).values.flatten().also { _cleanIpState.update { st -> st.copy(availableDatacenters = cleanIpEngine.getAvailableDatacenterTags()) } }
             _cleanIpState.update {
                 it.copy(
                     loadedSubnetsCount = list.size,
@@ -1446,30 +1455,46 @@ class AlanAutoPilotEngine private constructor(context: Context) : AlanEngineCont
         customTargets: String,
         portsCsv: String,
         customSni: String,
-        maxResults: Int
+        maxResults: Int,
+        gentleMode: Boolean,
+        workers: Int,
+        timeoutMs: Int,
+        probeCount: Int,
+        delayMs: Int
     ) {
         cleanIpScanJob?.cancel()
         cleanIpScanJob = scope.launch {
-            val plat = platform.trim().lowercase(Locale.US).ifBlank { "cloudflare" }
+            val dcTag = platform.trim().uppercase(Locale.US).ifBlank { "CLOUDFLARE" }
             val ports = CleanIpScannerEngine.parsePortList(portsCsv)
             val firstPort = ports.firstOrNull() ?: 443
+            val effWorkers = if (gentleMode) workers.coerceIn(1, 5) else workers.coerceIn(2, 40)
+            val effDelay = if (gentleMode) delayMs.coerceAtLeast(240) else delayMs.coerceAtLeast(0)
+
             _cleanIpState.update {
                 it.copy(
                     isRunning = true,
                     sourceMode = sourceMode,
                     port = firstPort,
-                    platform = plat,
+                    platform = dcTag,
                     portsCsv = ports.joinToString(","),
                     customSni = customSni.trim(),
+                    gentleMode = gentleMode,
                     percent = 2,
-                    summary = "در حال آماده‌سازی اهداف اسکن ($plat • پورت: ${ports.joinToString(",")})..."
+                    summary = "آماده‌سازی اسکن [${CleanIpScannerEngine.datacenterDisplayName(dcTag)}]..."
                 )
             }
             try {
+                // Sync categorized [TAG] database from GitHub Raw when using repo mode
+                if (sourceMode == "github" || sourceMode == "default") {
+                    cleanIpEngine.fetchCategorizedSubnetsFromGithub(_settings.value.subnetsRepoUrl)
+                    val tagsNow = cleanIpEngine.getAvailableDatacenterTags()
+                    _cleanIpState.update { it.copy(availableDatacenters = tagsNow) }
+                }
+
                 var explicitTargets: List<Pair<String, Int?>> = emptyList()
                 var effectiveSni = customSni.trim()
                 val subnets: List<String> = when {
-                    sourceMode == "custom" || sourceMode == "file" || plat == "custom" -> {
+                    sourceMode == "custom" || sourceMode == "file" || dcTag == "CUSTOM" -> {
                         val parsed = cleanIpEngine.parseUniversalTargets(customTargets)
                         explicitTargets = parsed.explicitEndpoints
                         if (effectiveSni.isBlank() && parsed.inferredSni.isNotBlank()) {
@@ -1478,13 +1503,10 @@ class AlanAutoPilotEngine private constructor(context: Context) : AlanEngineCont
                         if (parsed.cidrs.isNotEmpty() || explicitTargets.isNotEmpty()) {
                             parsed.cidrs
                         } else {
-                            CleanIpScannerEngine.defaultSubnetsForPlatform(plat)
+                            cleanIpEngine.getSubnetsForDatacenterTag(if (dcTag == "CUSTOM") "ALL" else dcTag)
                         }
                     }
-                    sourceMode == "github" && plat == "cloudflare" -> {
-                        cleanIpEngine.fetchSubnetsFromGithub(_settings.value.subnetsRepoUrl)
-                    }
-                    else -> CleanIpScannerEngine.defaultSubnetsForPlatform(plat)
+                    else -> cleanIpEngine.getSubnetsForDatacenterTag(dcTag)
                 }
 
                 val targetDesc = buildString {
@@ -1495,27 +1517,33 @@ class AlanAutoPilotEngine private constructor(context: Context) : AlanEngineCont
                     }
                 }.ifBlank { "پیش‌فرض" }
 
+                val modeTag = if (gentleMode) "Gentle(W=$effWorkers,D=${effDelay}ms)" else "Normal(W=$effWorkers)"
                 _cleanIpState.update {
                     it.copy(
                         loadedSubnetsCount = subnets.size + explicitTargets.size,
-                        summary = "اسکن موازی [$plat] روی $targetDesc (پورت ${ports.joinToString(",")})..."
+                        summary = "اسکن $modeTag • $targetDesc • پورت ${ports.joinToString(",")}"
                     )
                 }
-                appendLog("[IP-Scanner] شروع اسکن جامع | Platform=$plat | Targets=$targetDesc | Ports=${ports.joinToString(",")} | SNI=${effectiveSni.ifBlank { "AUTO" }}")
+                appendLog("[IP-Scanner] DC=$dcTag | Mode=$modeTag | Targets=$targetDesc | Ports=${ports.joinToString(",")} | Timeout=${timeoutMs}ms | Probes=$probeCount")
 
-                val results = cleanIpEngine.scanUniversalIps(
-                    platform = plat,
+                val results = cleanIpEngine.scanUniversalIpsTuned(
+                    platformTag = dcTag,
                     subnets = subnets,
                     explicitTargets = explicitTargets,
                     ports = ports,
                     customSni = effectiveSni,
                     maxResults = maxResults.coerceIn(5, 60),
-                    totalCandidates = 190,
+                    totalCandidates = if (gentleMode) 96 else 190,
+                    gentleMode = gentleMode,
+                    workers = effWorkers,
+                    timeoutMs = timeoutMs,
+                    probeCount = probeCount,
+                    delayMs = effDelay,
                     onProgress = { pct, tested, total, hits ->
                         _cleanIpState.update { st ->
                             st.copy(
                                 percent = pct,
-                                summary = "تست‌شده: $tested/$total  •  سالم: $hits  •  [$plat]"
+                                summary = "تست‌شده: $tested/$total  •  سالم: $hits  •  $modeTag"
                             )
                         }
                     },
@@ -1529,13 +1557,13 @@ class AlanAutoPilotEngine private constructor(context: Context) : AlanEngineCont
                         isRunning = false,
                         percent = 100,
                         summary = if (results.isNotEmpty()) {
-                            "اسکن کامل شد: ${results.size} آی‌پی سالم [$plat] (بهترین: ${results.first().latencyMs}ms)"
+                            "اسکن کامل شد: ${results.size} آی‌پی سالم (بهترین: ${results.first().platform} • ${results.first().latencyMs}ms)"
                         } else {
-                            "آی‌پی پاسخگویی یافت نشد؛ پورت، SNI یا رنج‌ها را تغییر دهید."
+                            "آی‌پی پاسخگویی یافت نشد؛ Gentle Mode یا پورت/رنج را بررسی کنید."
                         }
                     )
                 }
-                appendLog("[IP-Scanner] پایان اسکن [$plat]: ${results.size} آی‌پی سالم تایید شد.")
+                appendLog("[IP-Scanner] پایان اسکن [$dcTag]: ${results.size} آی‌پی سالم تایید شد.")
             } catch (_: CancellationException) {
                 _cleanIpState.update { it.copy(isRunning = false, summary = "اسکن IP متوقف شد.") }
             } finally {
@@ -1565,7 +1593,7 @@ class AlanAutoPilotEngine private constructor(context: Context) : AlanEngineCont
                 val subnets: List<String> = when (sourceMode) {
                     "custom" -> cleanIpEngine.parseSubnetsText(customRanges).ifEmpty { CleanIpScannerEngine.DEFAULT_CF_SUBNETS }
                     "default" -> CleanIpScannerEngine.DEFAULT_CF_SUBNETS
-                    else -> cleanIpEngine.fetchSubnetsFromGithub(_settings.value.subnetsRepoUrl)
+                    else -> cleanIpEngine.fetchCategorizedSubnetsFromGithub(_settings.value.subnetsRepoUrl).values.flatten().also { _cleanIpState.update { st -> st.copy(availableDatacenters = cleanIpEngine.getAvailableDatacenterTags()) } }
                 }
                 _cleanIpState.update {
                     it.copy(
@@ -5072,6 +5100,24 @@ class AlanAutoPilotEngine private constructor(context: Context) : AlanEngineCont
         liveBridge?.stop()
         liveBridge = null
         liveSession = null
+        synchronized(historyLock) {
+            pingHistoryQueue.clear()
+            rxHistoryQueue.clear()
+            txHistoryQueue.clear()
+        }
+        _telemetry.update {
+            it.copy(
+                pingMs = 0,
+                pingHistory = emptyList(),
+                rxRateKbps = 0f,
+                txRateKbps = 0f,
+                rxRateLabel = "0 B/s",
+                txRateLabel = "0 B/s",
+                rxHistory = emptyList(),
+                txHistory = emptyList(),
+                uptimeLabel = "00:00:00"
+            )
+        }
     }
 
     private fun isGenValid(gen: Long): Boolean = opGeneration.get() == gen
@@ -5455,6 +5501,7 @@ class AlanAutoPilotEngine private constructor(context: Context) : AlanEngineCont
                         memoryAuditIntervalMin = j.optInt("memoryAuditIntervalMin", 20),
                         methodLocked = j.optBoolean("methodLocked", false),
                         preferredAutoCountry = j.optString("preferredAutoCountry", "AUTO"),
+                        preferredAutoTransport = j.optString("preferredAutoTransport", "ALL"),
                         autoRenameOnScan = j.optBoolean("autoRenameOnScan", true)
                     )
                     AlanVpnService.splitTunnelMode = _settings.value.splitTunnelMode
@@ -5603,6 +5650,7 @@ class AlanAutoPilotEngine private constructor(context: Context) : AlanEngineCont
                     put("subnetsRepoUrl", s.subnetsRepoUrl)
                     put("autoCleanIpForCf", s.autoCleanIpForCf)
                     put("preferredAutoCountry", s.preferredAutoCountry)
+                    put("preferredAutoTransport", s.preferredAutoTransport)
                     put("autoRenameOnScan", s.autoRenameOnScan)
                     put("tunnelMode", s.tunnelMode)
                     put("activeDohUrl", s.activeDohUrl)
@@ -5831,6 +5879,324 @@ class AlanAutoPilotEngine private constructor(context: Context) : AlanEngineCont
     }
 
 
+    private fun detectTransportAndSecurity(prof: ProfileItem): Pair<String, String> {
+        val u = prof.uri.lowercase(Locale.US)
+        val transport = when {
+            u.contains("type=xhttp") || u.contains("type=splithttp") || u.contains("net\":\"xhttp") || u.contains("net\":\"splithttp") -> "XHTTP"
+            u.contains("type=ws") || u.contains("net\":\"ws") -> "WS"
+            u.contains("type=grpc") || u.contains("net\":\"grpc") -> "GRPC"
+            u.contains("type=httpupgrade") -> "HTTPUPGRADE"
+            u.contains("type=h2") || u.contains("type=http") -> "H2"
+            else -> "TCP"
+        }
+        val security = when {
+            u.contains("security=reality") || u.contains("pbk=") -> "REALITY"
+            u.contains("security=tls") || u.contains("tls\":\"tls") || prof.port == 443 -> "TLS"
+            else -> "NONE"
+        }
+        return transport to security
+    }
+
+    override fun stopCloudRepoSpeedTest() {
+        cloudRepoSpeedJob?.cancel()
+        cloudRepoSpeedJob = null
+        _cloudRepoSpeedState.update { it.copy(isRunning = false, summary = "تست سرعت مخزن متوقف شد.") }
+    }
+
+    override fun startCloudRepoSpeedTest(countryFilter: String, transportFilter: String) {
+        cloudRepoSpeedJob?.cancel()
+        cloudRepoSpeedJob = scope.launch {
+            val cFilter = countryFilter.trim().uppercase(Locale.US).ifBlank { "AUTO" }
+            val tFilter = transportFilter.trim().uppercase(Locale.US).ifBlank { "ALL" }
+            _cloudRepoSpeedRows.value = emptyList()
+            _cloudRepoSpeedState.value = CloudRepoSpeedUiState(
+                isRunning = true,
+                percent = 5,
+                summary = "در حال دریافت لیست سرورهای مخزن گیت‌هاب..."
+            )
+
+            try {
+                val allNodes = syncInternalOfficialAutoPoolSuspend()
+                if (allNodes.isEmpty()) {
+                    _cloudRepoSpeedState.value = CloudRepoSpeedUiState(
+                        isRunning = false,
+                        percent = 0,
+                        summary = "دریافت سرورهای مخزن ناموفق بود؛ اتصال اینترنت را بررسی کنید."
+                    )
+                    return@launch
+                }
+
+                val filtered = allNodes.filter { node ->
+                    val (tr, sec) = detectTransportAndSecurity(node)
+                    val protoUp = node.protocol.uppercase(Locale.US)
+                    val countryOk = cFilter == "AUTO" || cFilter == "ALL" || node.countryCode.equals(cFilter, ignoreCase = true)
+                    val transportOk = when (tFilter) {
+                        "ALL" -> true
+                        "XHTTP", "WS", "GRPC", "TCP", "H2", "HTTPUPGRADE" -> tr == tFilter
+                        "REALITY", "TLS" -> sec == tFilter
+                        "VLESS", "VMESS", "TROJAN", "SHADOWSOCKS", "SS" -> protoUp.startsWith(tFilter.take(4))
+                        else -> true
+                    }
+                    countryOk && transportOk
+                }.take(16)
+
+                if (filtered.isEmpty()) {
+                    _cloudRepoSpeedState.value = CloudRepoSpeedUiState(
+                        isRunning = false,
+                        percent = 0,
+                        summary = "سروری با فیلتر ($cFilter / $tFilter) در مخزن یافت نشد."
+                    )
+                    return@launch
+                }
+
+                _cloudRepoSpeedState.value = CloudRepoSpeedUiState(
+                    isRunning = true,
+                    percent = 14,
+                    summary = "تست سرعت واقعی ${filtered.size} سرور مخزن (پینگ + دانلود + آپلود)..."
+                )
+
+                val cfg = _settings.value
+                val winners = java.util.Collections.synchronizedList(ArrayList<CloudRepoSpeedRow>())
+                var testedCount = 0
+
+                pipelineMutex.withLock {
+                    if (_engineState.value == EngineState.CONNECTED) {
+                        teardownActiveRuntime()
+                        _engineState.value = EngineState.DISCONNECTED
+                    }
+
+                    // Keep battery & CPU cool: test 4 lanes concurrently per chunk
+                    val chunks = filtered.chunked(4)
+                    for (chunk in chunks) {
+                        if (!isActive) break
+                        val laneSpecs = ArrayList<Pair<ProfileItem, String>>()
+                        for (prof in chunk) {
+                            val origHost = prof.host.ifBlank { prof.originalHost }
+                            val ep = withContext(Dispatchers.IO) {
+                                cleanIpEngine.resolveUnpoisonedIpv4Blocking(origHost, 1100)
+                            }
+                            if (ep.isNotEmpty()) {
+                                laneSpecs.add(prof to ep)
+                            } else {
+                                testedCount++
+                            }
+                        }
+
+                        if (laneSpecs.isEmpty()) continue
+                        val multiSession = try {
+                            UriConfigCodec.compileMultiLaneProbeSession(laneSpecs, cfg)
+                        } catch (_: Throwable) {
+                            null
+                        } ?: continue
+
+                        val bridges = ArrayList<FullDuplexMutatorBridge>(multiSession.lanes.size)
+                        val usedVectors = ArrayList<String>(multiSession.lanes.size)
+                        xrayCoreManager.probeSilentMode = true
+                        try {
+                            for (lane in multiSession.lanes) {
+                                val plan = UriConfigCodec.buildBalancedRacePlan(lane.profile, cfg)
+                                val vec = plan.first()
+                                usedVectors.add(vec.vectorId)
+                                val br = FullDuplexMutatorBridge(
+                                    listenPort = lane.bridgePort,
+                                    initialRemoteHost = lane.remoteHost,
+                                    initialRemotePort = lane.remotePort,
+                                    initialVector = vec,
+                                    initialCustomStride = cfg.forwardStrideBytes,
+                                    initialJitterBytes = cfg.strideJitterBytes,
+                                    initialRawPassthrough = vec.family == "DIRECT"
+                                )
+                                br.start()
+                                bridges.add(br)
+                            }
+
+                            if (xrayCoreManager.startCore(multiSession.configJson)) {
+                                waitLocalHttpReady(multiSession.lanes.first().httpPort, 500L)
+                                coroutineScope {
+                                    multiSession.lanes.mapIndexed { lIdx, lane ->
+                                        async(Dispatchers.IO) {
+                                            try {
+                                                val pingRes = TunnelStreamVerifier.probeTunnelAndGeo(
+                                                    httpPort = lane.httpPort,
+                                                    timeoutMs = 2400L,
+                                                    fetchGeo = false
+                                                )
+                                                if (pingRes.ok && pingRes.latencyMs > 0) {
+                                                    val dlRes = TunnelStreamVerifier.measureSustainedDownloadKbps(lane.httpPort, 2800L)
+                                                    val ulRes = TunnelStreamVerifier.measureAccurateUploadKbps(lane.httpPort, 2800L)
+                                                    val (tr, sec) = detectTransportAndSecurity(lane.profile)
+                                                    val cSpec = CountryPaletteRegistry.resolveByCode(lane.profile.countryCode)
+                                                    val row = CloudRepoSpeedRow(
+                                                        id = lane.profile.uid,
+                                                        name = lane.profile.name,
+                                                        rawUri = lane.profile.uri,
+                                                        protocol = lane.profile.protocol,
+                                                        transport = tr,
+                                                        security = sec,
+                                                        countryCode = cSpec.code,
+                                                        countryNameFa = cSpec.nameFa,
+                                                        hostPort = "${lane.profile.host}:${lane.profile.port}",
+                                                        pingMs = pingRes.latencyMs,
+                                                        downloadKbps = if (dlRes.ok) dlRes.kbps.toDouble() else 0.0,
+                                                        uploadKbps = if (ulRes.ok) ulRes.kbps.toDouble() else 0.0,
+                                                        boundVector = usedVectors.getOrElse(lIdx) { "VEC-27" }
+                                                    )
+                                                    winners.add(row)
+                                                    val sorted = synchronized(winners) {
+                                                        winners.sortedByDescending {
+                                                            (it.downloadKbps * 1.4 + it.uploadKbps) - (it.pingMs / 14.0)
+                                                        }
+                                                    }
+                                                    _cloudRepoSpeedRows.value = sorted
+                                                }
+                                            } catch (_: Throwable) {
+                                            } finally {
+                                                testedCount++
+                                                val pct = (15 + ((testedCount * 85) / filtered.size.coerceAtLeast(1))).coerceIn(15, 99)
+                                                _cloudRepoSpeedState.value = CloudRepoSpeedUiState(
+                                                    isRunning = true,
+                                                    percent = pct,
+                                                    summary = "تست‌شده: $testedCount/${filtered.size}  •  سالم: ${winners.size}"
+                                                )
+                                            }
+                                        }
+                                    }.awaitAll()
+                                }
+                            }
+                        } finally {
+                            xrayCoreManager.stopCore()
+                            bridges.forEach { it.stop() }
+                            xrayCoreManager.probeSilentMode = false
+                        }
+                    }
+                }
+
+                val finalSorted = synchronized(winners) {
+                    winners.sortedByDescending { (it.downloadKbps * 1.4 + it.uploadKbps) - (it.pingMs / 14.0) }
+                }
+                _cloudRepoSpeedRows.value = finalSorted
+                _cloudRepoSpeedState.value = CloudRepoSpeedUiState(
+                    isRunning = false,
+                    percent = 100,
+                    summary = if (finalSorted.isNotEmpty()) {
+                        val top = finalSorted.first()
+                        "تست کامل شد: ${finalSorted.size} سرور سالم (بهترین: ${top.pingMs}ms • ↓${"%.0f".format(Locale.US, top.downloadKbps)} KB/s)"
+                    } else {
+                        "سرور پاسخگویی در این فیلتر یافت نشد؛ فیلتر را روی همه بگذارید و دوباره تست کنید."
+                    }
+                )
+            } catch (_: CancellationException) {
+                _cloudRepoSpeedState.update { it.copy(isRunning = false, summary = "تست سرعت مخزن متوقف شد.") }
+            } finally {
+                _cloudRepoSpeedState.update { it.copy(isRunning = false) }
+            }
+        }
+    }
+
+    override fun connectCloudRepoSpeedRow(row: CloudRepoSpeedRow) {
+        val parsed = UriConfigCodec.parseUriToProfileItem(row.rawUri) ?: return
+        val list = _profiles.value.toMutableList()
+        val existingIdx = list.indexOfFirst { it.uri == row.rawUri }
+        val targetIdx = if (existingIdx >= 0) {
+            val cur = list[existingIdx]
+            list[existingIdx] = cur.copy(
+                pingMs = row.pingMs,
+                cachedVectorId = row.boundVector,
+                status = "VERIFIED"
+            )
+            existingIdx
+        } else {
+            val cSpec = CountryPaletteRegistry.resolveByCode(row.countryCode)
+            val fresh = parsed.copy(
+                name = row.name,
+                pingMs = row.pingMs,
+                cachedVectorId = row.boundVector,
+                status = "VERIFIED",
+                countryCode = cSpec.code,
+                countryName = cSpec.nameFa,
+                flagEmoji = cSpec.flagEmoji,
+                flagStripeColors = cSpec.stripeColors,
+                accentPrimaryColor = cSpec.accentPrimary,
+                accentSecondaryColor = cSpec.accentSecondary
+            )
+            list.add(0, fresh)
+            0
+        }
+        _profiles.value = list
+        saveRepositoryToDisk()
+        connectScannedProfile(targetIdx, row.boundVector, "")
+    }
+
+    override fun exportFullBackupJson(): String {
+        return try {
+            saveSettingsToDisk()
+            saveRepositoryToDisk()
+            synchronized(storageLock) {
+                val root = JSONObject()
+                root.put("schema", "alan_rip_dpi_full_backup_v1")
+                root.put("appVersion", com.alan.ripdpi.model.APP_VERSION)
+                root.put("exportedAt", System.currentTimeMillis())
+
+                if (settingsFile.exists()) {
+                    root.put("settings", JSONObject(settingsFile.readText(Charsets.UTF_8)))
+                }
+                if (subscriptionsFile.exists()) {
+                    root.put("subscriptions", JSONArray(subscriptionsFile.readText(Charsets.UTF_8)))
+                }
+                if (repositoryFile.exists()) {
+                    val rawRepo = repositoryFile.readText(Charsets.UTF_8).trim()
+                    if (rawRepo.startsWith("[")) root.put("profiles", JSONArray(rawRepo))
+                    else if (rawRepo.startsWith("{")) root.put("profilesObj", JSONObject(rawRepo))
+                }
+                root.put("carrierMemory", AlanCarrierMemory.exportJsonArray())
+                root.toString(2)
+            }
+        } catch (t: Throwable) {
+            appendLog("[Backup] خطا در تهیه بکاپ: ${t.message}")
+            ""
+        }
+    }
+
+    override fun importFullBackupJson(rawJson: String): Pair<Boolean, String> {
+        return try {
+            val root = JSONObject(rawJson.trim())
+            val hasAny = root.has("settings") || root.has("profiles") || root.has("profilesObj") || root.has("subscriptions") || root.has("carrierMemory")
+            if (!hasAny) {
+                return false to "فرمت فایل بکاپ معتبر نیست."
+            }
+            var profCount = 0
+            var subCount = 0
+            var memCount = 0
+            synchronized(storageLock) {
+                root.optJSONObject("settings")?.let { sObj ->
+                    settingsFile.writeText(sObj.toString(2), Charsets.UTF_8)
+                }
+                root.optJSONArray("subscriptions")?.let { subArr ->
+                    subscriptionsFile.writeText(subArr.toString(2), Charsets.UTF_8)
+                    subCount = subArr.length()
+                }
+                root.optJSONArray("profiles")?.let { pArr ->
+                    repositoryFile.writeText(pArr.toString(2), Charsets.UTF_8)
+                    profCount = pArr.length()
+                }
+                root.optJSONObject("profilesObj")?.let { pObj ->
+                    repositoryFile.writeText(pObj.toString(2), Charsets.UTF_8)
+                    profCount = pObj.optJSONArray("profiles")?.length() ?: pObj.length()
+                }
+            }
+            root.optJSONArray("carrierMemory")?.let { cmArr ->
+                memCount = AlanCarrierMemory.importJsonArray(appContext, cmArr)
+            }
+            loadPersistentData()
+            val msg = "بکاپ بازیابی شد ($profCount کانفیگ • $subCount ساب • $memCount رکورد اپراتور)"
+            appendLog("[Backup] $msg")
+            true to msg
+        } catch (t: Throwable) {
+            appendLog("[Backup] خطا در بازیابی بکاپ: ${t.message}")
+            false to "خطا در خواندن فایل بکاپ: ${t.javaClass.simpleName}"
+        }
+    }
+
     override fun clearDnsCache(): Int {
         val clearedBridge = FullDuplexMutatorBridge.clearDnsCache()
         val swept = try { liveBridge?.sweepDeadSockets() ?: 0 } catch (_: Throwable) { 0 }
@@ -5846,9 +6212,12 @@ class AlanAutoPilotEngine private constructor(context: Context) : AlanEngineCont
     override fun pingActiveTarget() {
         scope.launch(Dispatchers.IO) {
             val session = liveSession
+            // Immediately clear stale display so user never sees a fake/cached ping
+            _telemetry.update { it.copy(pingMs = 0, statusDetail = "در حال سنجش پینگ واقعی...") }
+
             if (_engineState.value == EngineState.CONNECTED && session != null) {
-                appendLog("[Ping] در حال تست پینگ واقعی تونل فعال...")
-                val probe = TunnelStreamVerifier.fastProbe(session.httpPort, 4000L)
+                appendLog("[Ping] در حال تست پینگ واقعی End-to-End از طریق تونل فعال...")
+                val probe = TunnelStreamVerifier.fastProbe(session.httpPort, 3800L)
                 if (probe.ok) {
                     val pMs = probe.latencyMs.toInt().coerceAtLeast(1)
                     pushPingSample(pMs.toFloat())
@@ -5856,22 +6225,60 @@ class AlanAutoPilotEngine private constructor(context: Context) : AlanEngineCont
                         it.copy(
                             pingMs = pMs,
                             pingHistory = snapshotQueue(pingHistoryQueue),
-                            statusDetail = "پینگ واقعی تونل تایید شد: ${pMs}ms  •  ${it.activeVectorId}"
+                            statusDetail = "پینگ واقعی تونل: ${pMs}ms  •  ${it.activeVectorId}"
                         )
                     }
-                    appendLog("[Ping] پینگ واقعی تونل فعال: ${pMs}ms")
+                    appendLog("[Ping] پینگ واقعی تونل تایید شد: ${pMs}ms")
                 } else {
-                    _telemetry.update { it.copy(statusDetail = "تست پینگ تونل ناموفق بود (${probe.reason})") }
-                    appendLog("[Ping] خطا در پینگ تونل: ${probe.reason}")
+                    _telemetry.update {
+                        it.copy(
+                            pingMs = 0,
+                            statusDetail = "پینگ واقعی تونل ناموفق (${probe.reason})"
+                        )
+                    }
+                    appendLog("[Ping] خطا در پینگ واقعی تونل: ${probe.reason}")
                 }
             } else {
                 val idx = _selectedIndex.value
                 val prof = _profiles.value.getOrNull(idx)
-                if (prof != null) {
-                    appendLog("[Ping] تست سریع پینگ کانفیگ '${prof.name}'...")
-                    pingSingleConfig(idx, true)
+                if (prof == null) {
+                    _telemetry.update { it.copy(pingMs = 0, statusDetail = "ابتدا یک کانفیگ انتخاب کنید یا متصل شوید.") }
+                    return@launch
+                }
+                appendLog("[Ping] تست پینگ واقعی تونل روی کانفیگ '${prof.name}'...")
+                // Clear old cached ping on profile before real test
+                _profiles.update { list ->
+                    list.mapIndexed { i, item -> if (i == idx) item.copy(pingMs = 0) else item }
+                }
+                pingSingleConfig(idx, true)
+
+                // Wait for real micro-tunnel probe result (max 9s) and reflect ONLY the true verified ping
+                var measured = 0
+                for (step in 0 until 45) {
+                    delay(200L)
+                    if (_engineState.value == EngineState.CONNECTED) return@launch
+                    val cur = _profiles.value.getOrNull(idx)?.pingMs ?: 0
+                    if (cur != 0) {
+                        measured = cur
+                        break
+                    }
+                }
+                if (measured > 0) {
+                    pushPingSample(measured.toFloat())
+                    _telemetry.update {
+                        it.copy(
+                            pingMs = measured,
+                            pingHistory = snapshotQueue(pingHistoryQueue),
+                            statusDetail = "پینگ واقعی کانفیگ '${prof.name}': ${measured}ms"
+                        )
+                    }
                 } else {
-                    _telemetry.update { it.copy(statusDetail = "کانفیگی برای پینگ انتخاب نشده است.") }
+                    _telemetry.update {
+                        it.copy(
+                            pingMs = 0,
+                            statusDetail = "کانفیگ '${prof.name}' در تست واقعی پاسخ نداد (Timeout)"
+                        )
+                    }
                 }
             }
         }

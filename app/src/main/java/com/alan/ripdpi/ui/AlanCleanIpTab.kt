@@ -36,6 +36,11 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.material.icons.outlined.UploadFile
+import androidx.compose.material.icons.outlined.KeyboardArrowDown
+import androidx.compose.material.icons.outlined.Tune
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
+import com.alan.ripdpi.core.CleanIpScannerEngine
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
@@ -74,8 +79,13 @@ fun CleanIpScannerScreen(
         customTargets: String,
         portsCsv: String,
         customSni: String,
-        maxResults: Int
-    ) -> Unit = { _, src, cust, pCsv, _, maxR ->
+        maxResults: Int,
+        gentleMode: Boolean,
+        workers: Int,
+        timeoutMs: Int,
+        probeCount: Int,
+        delayMs: Int
+    ) -> Unit = { _, src, cust, pCsv, _, maxR, _, _, _, _, _ ->
         val p0 = pCsv.split(",", " ").mapNotNull { it.trim().toIntOrNull() }.firstOrNull() ?: 443
         onStartScan(src, cust, p0, maxR)
     },
@@ -102,7 +112,14 @@ fun CleanIpScannerScreen(
     var customDohInput by rememberSaveable { mutableStateOf("") }
     var showAddDohModal by remember { mutableStateOf(false) }
 
-    var selectedPlatform by rememberSaveable { mutableStateOf("cloudflare") }
+    var selectedPlatform by rememberSaveable { mutableStateOf("CLOUDFLARE") }
+    var gentleModeEnabled by rememberSaveable { mutableStateOf(false) }
+    var workersText by rememberSaveable { mutableStateOf("18") }
+    var timeoutMsText by rememberSaveable { mutableStateOf("1800") }
+    var probeCountText by rememberSaveable { mutableStateOf("2") }
+    var delayMsText by rememberSaveable { mutableStateOf("0") }
+    var showAdvancedTuning by rememberSaveable { mutableStateOf(false) }
+    var showDatacenterPicker by remember { mutableStateOf(false) }
     var sourceMode by rememberSaveable { mutableStateOf("github") }
     var portsCsvText by rememberSaveable { mutableStateOf("443") }
     var customSniText by rememberSaveable { mutableStateOf("") }
@@ -405,63 +422,13 @@ fun CleanIpScannerScreen(
                 }
             }
 
-            // Platform Presets Bar (Cloudflare, Railway/Fastly, Gcore, AWS CloudFront, Arvan, All, Custom)
-            val platformChips = remember {
-                listOf(
-                    "cloudflare" to "Cloudflare",
-                    "railway" to "Railway / Fastly",
-                    "gcore" to "Gcore",
-                    "cloudfront" to "CloudFront",
-                    "arvan" to "ArvanCloud",
-                    "all" to "همه CDNها",
-                    "custom" to "دلخواه / تک IP"
-                )
-            }
-
-            Row(
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .horizontalScroll(rememberScrollState())
-            ) {
-                platformChips.forEach { (platKey, platLabel) ->
-                    val sel = selectedPlatform == platKey
-                    Box(
-                        contentAlignment = Alignment.Center,
-                        modifier = Modifier
-                            .height(33.dp)
-                            .then(
-                                if (sel) Modifier.alanInteractiveLiquidGlass(
-                                    highlighted = true,
-                                    cornerRadius = 11.dp,
-                                    accentBorderColor = p.accentGold
-                                ) {
-                                    selectedPlatform = platKey
-                                    if (platKey == "custom") sourceMode = "custom"
-                                } else Modifier
-                                    .alanGlassCard(cornerRadius = 11.dp)
-                                    .alanSpringClickable {
-                                        selectedPlatform = platKey
-                                        if (platKey == "custom") {
-                                            sourceMode = "custom"
-                                        } else if (sourceMode == "github" && platKey != "cloudflare") {
-                                            sourceMode = "default"
-                                        }
-                                    }
-                            )
-                            .padding(horizontal = 11.dp)
-                    ) {
-                        Text(
-                            text = platLabel,
-                            color = if (sel) p.accentGold else p.textSecondary,
-                            fontWeight = if (sel) FontWeight.ExtraBold else FontWeight.SemiBold,
-                            fontSize = 10.5.sp
-                        )
-                    }
+            val datacenterOptions = remember(cleanIpState.availableDatacenters) {
+                cleanIpState.availableDatacenters.ifEmpty {
+                    listOf("ALL", "CLOUDFLARE", "AKAMAI", "FASTLY_RAILWAY", "CLOUDFRONT", "GCORE", "ARVAN", "EDGIO", "BUNNY", "GOOGLE_GCP", "AZURE", "CUSTOM")
                 }
             }
 
-            // Universal Scanner Control Panel (Tactile Neumorphism shell)
+            // Sleek Pro Universal Scanner Control Pod (Tactile Neumorphism + Liquid Glass accents)
             Column(
                 verticalArrangement = Arrangement.spacedBy(8.dp),
                 modifier = Modifier
@@ -469,7 +436,80 @@ fun CleanIpScannerScreen(
                     .alanGlassCard(cornerRadius = 18.dp)
                     .padding(12.dp)
             ) {
-                // Source Mode Selector: Preset/GitHub | Inline Targets | Import .txt/.csv File
+                // Row 1: Clean Datacenter Dropdown + GitHub Sync & URL Edit
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(7.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(42.dp)
+                            .alanInteractiveLiquidGlass(
+                                highlighted = true,
+                                cornerRadius = 12.dp,
+                                accentBorderColor = p.accentGold
+                            ) {
+                                showDatacenterPicker = true
+                            }
+                            .padding(horizontal = 11.dp)
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("دیتاسنتر / منبع رنج IP", color = p.textMuted, fontSize = 9.sp)
+                            Text(
+                                text = CleanIpScannerEngine.datacenterDisplayName(selectedPlatform),
+                                color = p.accentGold,
+                                fontWeight = FontWeight.ExtraBold,
+                                fontSize = 11.5.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        Icon(Icons.Outlined.KeyboardArrowDown, null, tint = p.accentGold, modifier = Modifier.size(18.dp))
+                    }
+
+                    AlanNeuIconButton(Icons.Outlined.Refresh, p.emerald, 38.dp) {
+                        onRefreshGithubSubnets()
+                        feedback = "در حال همگام‌سازی رنج‌های تگ‌بندی‌شده از گیت‌هاب..."
+                    }
+                    AlanNeuIconButton(Icons.Outlined.Edit, p.textSecondary, 38.dp) {
+                        editingRepoUrl = !editingRepoUrl
+                    }
+                }
+
+                if (editingRepoUrl) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        AlanSheetTextField(
+                            label = "لینک Raw فایل subnets.txt تگ‌بندی‌شده گیت‌هاب",
+                            value = repoUrlDraft,
+                            onValueChange = { repoUrlDraft = it },
+                            ltr = true,
+                            modifier = Modifier.weight(1f)
+                        )
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier
+                                .height(44.dp)
+                                .alanInteractiveLiquidGlass(highlighted = true, cornerRadius = 11.dp) {
+                                    onUpdateSubnetsUrl(repoUrlDraft.trim())
+                                    editingRepoUrl = false
+                                    feedback = "لینک مخزن رنج‌ها ذخیره شد."
+                                }
+                                .padding(horizontal = 12.dp)
+                        ) {
+                            Text("ثبت", color = p.accentGold, fontWeight = FontWeight.ExtraBold, fontSize = 11.sp)
+                        }
+                    }
+                }
+
+                // Row 2: Source Mode (Repo Subnets | Inline Any IP/Range/Domain | File .txt/.csv)
                 Row(
                     horizontalArrangement = Arrangement.spacedBy(5.dp),
                     modifier = Modifier
@@ -477,19 +517,17 @@ fun CleanIpScannerScreen(
                         .alanNeuInset(cornerRadius = 12.dp)
                         .padding(4.dp)
                 ) {
-                    val presetKey = if (selectedPlatform == "cloudflare") "github" else "default"
-                    val presetTitle = if (selectedPlatform == "cloudflare") "گیت‌هاب / رنج CF" else "رنج پلتفرم"
                     listOf(
-                        presetKey to presetTitle,
-                        "custom" to "ورود مستقیم",
+                        "github" to "رنج دیتاسنتر (${cleanIpState.loadedSubnetsCount})",
+                        "custom" to "ورود مستقیم IP/رنج",
                         "file" to "ورود از فایل"
                     ).forEach { (key, title) ->
-                        val isSel = sourceMode == key || (key == "github" && sourceMode == "default" && selectedPlatform == "cloudflare")
+                        val isSel = sourceMode == key || (key == "github" && sourceMode == "default")
                         Box(
                             contentAlignment = Alignment.Center,
                             modifier = Modifier
                                 .weight(1f)
-                                .height(32.dp)
+                                .height(31.dp)
                                 .then(
                                     if (isSel) Modifier.alanLiquidGlass(highlighted = true, cornerRadius = 9.dp)
                                     else Modifier.clip(RoundedCornerShape(9.dp))
@@ -506,78 +544,26 @@ fun CleanIpScannerScreen(
                                 text = title,
                                 color = if (isSel) p.accentGold else p.textSecondary,
                                 fontWeight = if (isSel) FontWeight.ExtraBold else FontWeight.SemiBold,
-                                fontSize = 10.5.sp,
-                                maxLines = 1
+                                fontSize = 10.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
                             )
                         }
                     }
                 }
 
-                // GitHub Subnet Sync Row (when Cloudflare + GitHub mode)
-                if (selectedPlatform == "cloudflare" && (sourceMode == "github" || sourceMode == "default")) {
+                // Inline / File Input Editor (Accepts ANY IP, IP:Port, CIDR, start-end range, or domain)
+                if (sourceMode == "custom" || sourceMode == "file" || selectedPlatform.equals("CUSTOM", true)) {
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.SpaceBetween,
                         modifier = Modifier.fillMaxWidth()
                     ) {
                         Text(
-                            text = "رنج‌های آماده: ${cleanIpState.loadedSubnetsCount} ساب‌نت",
-                            color = p.textSecondary,
-                            fontSize = 10.5.sp,
-                            modifier = Modifier.weight(1f)
-                        )
-                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                            AlanNeuIconButton(Icons.Outlined.Edit, p.textSecondary, 32.dp) {
-                                editingRepoUrl = !editingRepoUrl
-                            }
-                            AlanNeuIconButton(Icons.Outlined.Refresh, p.emerald, 32.dp) {
-                                onRefreshGithubSubnets()
-                                feedback = "در حال بروزرسانی ساب‌نت‌ها از گیت‌هاب..."
-                            }
-                        }
-                    }
-                    if (editingRepoUrl) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            AlanSheetTextField(
-                                label = "لینک فایل subnets.txt گیت‌هاب",
-                                value = repoUrlDraft,
-                                onValueChange = { repoUrlDraft = it },
-                                ltr = true,
-                                modifier = Modifier.weight(1f)
-                            )
-                            Box(
-                                contentAlignment = Alignment.Center,
-                                modifier = Modifier
-                                    .height(44.dp)
-                                    .alanInteractiveLiquidGlass(highlighted = true, cornerRadius = 11.dp) {
-                                        onUpdateSubnetsUrl(repoUrlDraft.trim())
-                                        editingRepoUrl = false
-                                        feedback = "لینک ساب‌نت ذخیره شد."
-                                    }
-                                    .padding(horizontal = 12.dp)
-                            ) {
-                                Text("ثبت", color = p.accentGold, fontWeight = FontWeight.ExtraBold, fontSize = 11.sp)
-                            }
-                        }
-                    }
-                }
-
-                // Inline / File Input Editor (Single IP, IP:Port, CIDR, Range start-end, Domain)
-                if (sourceMode == "custom" || sourceMode == "file" || selectedPlatform == "custom") {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Text(
-                            text = importedFileLabel.ifBlank { "تک IP، IP:Port، CIDR، رنج (a-b) یا دامنه:" },
+                            text = importedFileLabel.ifBlank { "هر IP، IP:Port، CIDR، رنج (a-b) یا دامنه (تشخیص خودکار دیتاسنتر):" },
                             color = p.emerald,
                             fontWeight = FontWeight.Bold,
-                            fontSize = 10.2.sp,
+                            fontSize = 9.8.sp,
                             modifier = Modifier.weight(1f)
                         )
                         Row(
@@ -588,14 +574,14 @@ fun CleanIpScannerScreen(
                                 .alanSpringClickable {
                                     ipFileLauncher.launch(arrayOf("text/*", "application/octet-stream", "*/*"))
                                 }
-                                .padding(horizontal = 9.dp, vertical = 5.dp)
+                                .padding(horizontal = 8.dp, vertical = 4.dp)
                         ) {
-                            Icon(Icons.Outlined.UploadFile, null, tint = p.accentGold, modifier = Modifier.size(14.dp))
-                            Text("فایل .txt", color = p.accentGold, fontWeight = FontWeight.ExtraBold, fontSize = 10.sp)
+                            Icon(Icons.Outlined.UploadFile, null, tint = p.accentGold, modifier = Modifier.size(13.dp))
+                            Text("فایل .txt", color = p.accentGold, fontWeight = FontWeight.ExtraBold, fontSize = 9.8.sp)
                         }
                     }
                     AlanSheetTextField(
-                        label = "مثال: 66.33.22.11:443 یا 151.101.0.0/20 یا app.up.railway.app",
+                        label = "مثال: 23.32.10.5 • 66.33.22.11:443 • 104.16.0.0/20",
                         value = customRangesText,
                         onValueChange = { customRangesText = it },
                         ltr = true,
@@ -603,64 +589,151 @@ fun CleanIpScannerScreen(
                     )
                 }
 
-                // Multi-Port Input + Quick Port Presets + Max Hits
-                Row(horizontalArrangement = Arrangement.spacedBy(7.dp), modifier = Modifier.fillMaxWidth()) {
-                    AlanSheetTextField(
-                        label = "پورت‌ها (مثلاً 443,8443,2053)",
-                        value = portsCsvText,
-                        onValueChange = { portsCsvText = it },
-                        ltr = true,
-                        modifier = Modifier.weight(1.45f)
-                    )
-                    AlanSheetTextField(
-                        label = "تعداد خروجی",
-                        value = maxHitsText,
-                        onValueChange = { maxHitsText = it.filter { ch -> ch.isDigit() }.take(2) },
-                        ltr = true,
-                        modifier = Modifier.weight(0.65f)
-                    )
-                }
-
-                // Quick Port Preset Chips
+                // Row 3: Gentle Mode Toggle (Anti-ISP Block) + Advanced Tuning Expand Button
                 Row(
-                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
                     modifier = Modifier
                         .fillMaxWidth()
-                        .horizontalScroll(rememberScrollState())
+                        .alanNeuInset(cornerRadius = 12.dp, accented = gentleModeEnabled)
+                        .padding(horizontal = 10.dp, vertical = 5.dp)
                 ) {
-                    listOf(
-                        "443" to "443",
-                        "443,8443,2053" to "TLS سریع",
-                        "443,2053,2083,2087,2096,8443" to "همه TLS",
-                        "80,8080,8880,2052,2082,2086" to "پورت HTTP",
-                        "443,80,8443,2096" to "ترکیبی"
-                    ).forEach { (pVal, pLabel) ->
-                        val activeP = portsCsvText.trim() == pVal
-                        Box(
-                            contentAlignment = Alignment.Center,
-                            modifier = Modifier
-                                .height(26.dp)
-                                .then(if (activeP) Modifier.alanNeuInset(cornerRadius = 8.dp, accented = true) else Modifier.alanGlassCard(cornerRadius = 8.dp))
-                                .clickable { portsCsvText = pVal }
-                                .padding(horizontal = 8.dp)
-                        ) {
-                            Text(
-                                text = pLabel,
-                                color = if (activeP) p.emerald else p.textMuted,
-                                fontWeight = FontWeight.Bold,
-                                fontSize = 9.5.sp
-                            )
-                        }
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "حالت ملایم ضدبلاک (Gentle Mode)",
+                            color = if (gentleModeEnabled) p.emerald else p.textPrimary,
+                            fontWeight = FontWeight.ExtraBold,
+                            fontSize = 11.sp
+                        )
+                        Text(
+                            text = if (gentleModeEnabled) "فعال: وورکر پایین + تاخیر تصادفی جهت جلوگیری از بلاک ISP" else "برای ISPهایی که اسکن سریع را بلاک می‌کنند فعال کنید",
+                            color = p.textMuted,
+                            fontSize = 9.2.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    Switch(
+                        checked = gentleModeEnabled,
+                        onCheckedChange = { on ->
+                            gentleModeEnabled = on
+                            if (on) {
+                                workersText = "3"
+                                timeoutMsText = "2200"
+                                probeCountText = "2"
+                                delayMsText = "300"
+                            } else {
+                                workersText = "18"
+                                timeoutMsText = "1800"
+                                probeCountText = "2"
+                                delayMsText = "0"
+                            }
+                        },
+                        colors = SwitchDefaults.colors(
+                            checkedThumbColor = Color.White,
+                            checkedTrackColor = p.emerald,
+                            uncheckedThumbColor = p.textSecondary,
+                            uncheckedTrackColor = p.subtleBg
+                        )
+                    )
+                    Spacer(Modifier.width(4.dp))
+                    AlanNeuIconButton(
+                        icon = Icons.Outlined.Tune,
+                        tint = if (showAdvancedTuning) p.accentGold else p.textSecondary,
+                        size = 32.dp
+                    ) {
+                        showAdvancedTuning = !showAdvancedTuning
                     }
                 }
 
-                // Optional Custom SNI / Host Probe Field (useful for Railway / Custom Domains / CDN!)
-                AlanSheetTextField(
-                    label = "SNI / Host تست (اختیاری — خالی = خودکار بر اساس پلتفرم)",
-                    value = customSniText,
-                    onValueChange = { customSniText = it },
-                    ltr = true
-                )
+                // Collapsible Pro Tuning: Workers / Timeout / Probes / Delay / Ports / SNI
+                if (showAdvancedTuning) {
+                    Column(
+                        verticalArrangement = Arrangement.spacedBy(7.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .alanNeuInset(cornerRadius = 13.dp)
+                            .padding(10.dp)
+                    ) {
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
+                            AlanSheetTextField(
+                                label = "Worker (تعداد)",
+                                value = workersText,
+                                onValueChange = { workersText = it.filter(Char::isDigit).take(2) },
+                                ltr = true,
+                                modifier = Modifier.weight(1f)
+                            )
+                            AlanSheetTextField(
+                                label = "Timeout (ms)",
+                                value = timeoutMsText,
+                                onValueChange = { timeoutMsText = it.filter(Char::isDigit).take(4) },
+                                ltr = true,
+                                modifier = Modifier.weight(1f)
+                            )
+                        }
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
+                            AlanSheetTextField(
+                                label = "تعداد Probe (1-5)",
+                                value = probeCountText,
+                                onValueChange = { probeCountText = it.filter(Char::isDigit).take(1) },
+                                ltr = true,
+                                modifier = Modifier.weight(1f)
+                            )
+                            AlanSheetTextField(
+                                label = "تاخیر Delay (ms)",
+                                value = delayMsText,
+                                onValueChange = { delayMsText = it.filter(Char::isDigit).take(4) },
+                                ltr = true,
+                                modifier = Modifier.weight(1f)
+                            )
+                            AlanSheetTextField(
+                                label = "حداکثر نتیجه",
+                                value = maxHitsText,
+                                onValueChange = { maxHitsText = it.filter(Char::isDigit).take(2) },
+                                ltr = true,
+                                modifier = Modifier.weight(0.85f)
+                            )
+                        }
+                        AlanSheetTextField(
+                            label = "پورت‌ها (مثلاً 443,8443,2053)",
+                            value = portsCsvText,
+                            onValueChange = { portsCsvText = it },
+                            ltr = true
+                        )
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(5.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState())
+                        ) {
+                            listOf(
+                                "443" to "443",
+                                "443,8443,2053" to "TLS سریع",
+                                "443,2053,2083,2087,2096,8443" to "همه TLS",
+                                "80,8080,8880,2052,2082,2086" to "HTTP",
+                                "443,80,8443,2096" to "ترکیبی"
+                            ).forEach { (pVal, pLabel) ->
+                                val activeP = portsCsvText.trim() == pVal
+                                Box(
+                                    contentAlignment = Alignment.Center,
+                                    modifier = Modifier
+                                        .height(25.dp)
+                                        .then(if (activeP) Modifier.alanNeuInset(cornerRadius = 8.dp, accented = true) else Modifier.alanGlassCard(cornerRadius = 8.dp))
+                                        .clickable { portsCsvText = pVal }
+                                        .padding(horizontal = 8.dp)
+                                ) {
+                                    Text(pLabel, color = if (activeP) p.emerald else p.textMuted, fontWeight = FontWeight.Bold, fontSize = 9.5.sp)
+                                }
+                            }
+                        }
+                        AlanSheetTextField(
+                            label = "SNI / Host تست (اختیاری — خالی = خودکار)",
+                            value = customSniText,
+                            onValueChange = { customSniText = it },
+                            ltr = true
+                        )
+                    }
+                }
 
                 if (cleanIpState.isRunning) {
                     Box(modifier = Modifier.fillMaxWidth().height(5.dp).alanNeuInset(cornerRadius = 3.dp)) {
@@ -669,7 +742,7 @@ fun CleanIpScannerScreen(
                                 .fillMaxWidth(animPct)
                                 .height(5.dp)
                                 .clip(RoundedCornerShape(3.dp))
-                                .background(p.accentGold)
+                                .background(if (gentleModeEnabled) p.emerald else p.accentGold)
                         )
                     }
                 }
@@ -683,7 +756,7 @@ fun CleanIpScannerScreen(
                     Box(
                         contentAlignment = Alignment.Center,
                         modifier = Modifier
-                            .weight(1.2f)
+                            .weight(1.25f)
                             .height(40.dp)
                             .then(
                                 if (cleanIpState.isRunning) Modifier
@@ -692,17 +765,26 @@ fun CleanIpScannerScreen(
                                 else Modifier.alanInteractiveLiquidGlass(
                                     highlighted = true,
                                     cornerRadius = 12.dp,
-                                    accentBorderColor = p.accentGold
+                                    accentBorderColor = if (gentleModeEnabled) p.emerald else p.accentGold
                                 ) {
                                     checkedIps.clear()
                                     val maxR = maxHitsText.toIntOrNull()?.coerceIn(5, 60) ?: 25
+                                    val wVal = workersText.toIntOrNull() ?: if (gentleModeEnabled) 3 else 18
+                                    val tVal = timeoutMsText.toIntOrNull() ?: if (gentleModeEnabled) 2200 else 1800
+                                    val pVal = probeCountText.toIntOrNull() ?: 2
+                                    val dVal = delayMsText.toIntOrNull() ?: if (gentleModeEnabled) 300 else 0
                                     onStartUniversalScan(
                                         selectedPlatform,
                                         sourceMode,
                                         customRangesText,
                                         portsCsvText,
                                         customSniText,
-                                        maxR
+                                        maxR,
+                                        gentleModeEnabled,
+                                        wVal,
+                                        tVal,
+                                        pVal,
+                                        dVal
                                     )
                                 }
                             )
@@ -711,12 +793,16 @@ fun CleanIpScannerScreen(
                             Icon(
                                 imageVector = if (cleanIpState.isRunning) Icons.Outlined.Close else Icons.Outlined.Bolt,
                                 contentDescription = null,
-                                tint = if (cleanIpState.isRunning) p.danger else p.accentGold,
+                                tint = if (cleanIpState.isRunning) p.danger else if (gentleModeEnabled) p.emerald else p.accentGold,
                                 modifier = Modifier.size(16.dp)
                             )
                             Text(
-                                text = if (cleanIpState.isRunning) "توقف اسکن" else "شروع اسکن جامع",
-                                color = if (cleanIpState.isRunning) p.danger else p.accentGold,
+                                text = when {
+                                    cleanIpState.isRunning -> "توقف اسکن"
+                                    gentleModeEnabled -> "شروع Gentle Scan"
+                                    else -> "شروع اسکن جامع"
+                                },
+                                color = if (cleanIpState.isRunning) p.danger else if (gentleModeEnabled) p.emerald else p.accentGold,
                                 fontWeight = FontWeight.ExtraBold,
                                 fontSize = 11.8.sp
                             )
@@ -736,7 +822,7 @@ fun CleanIpScannerScreen(
                                 }
                         ) {
                             Text(
-                                text = if (checkedIps.isEmpty()) "اعمال / کلون (${cleanIpHits.size})" else "اعمال انتخابی (${checkedIps.size})",
+                                text = if (checkedIps.isEmpty()) "اعمال / کلون (${cleanIpHits.size})" else "اعمال (${checkedIps.size})",
                                 color = p.emerald,
                                 fontWeight = FontWeight.ExtraBold,
                                 fontSize = 11.sp,
@@ -749,13 +835,13 @@ fun CleanIpScannerScreen(
                 Text(
                     text = feedback.ifBlank { cleanIpState.summary },
                     color = if (cleanIpHits.isNotEmpty()) p.emerald else p.textSecondary,
-                    fontSize = 10.5.sp,
+                    fontSize = 10.2.sp,
                     maxLines = 2,
                     overflow = TextOverflow.Ellipsis
                 )
             }
 
-            // Results List (Rank 1 in Liquid Glass, others in clean Neumorphism)
+            // Results List with Auto-Detected Datacenter Badges
             LazyColumn(
                 verticalArrangement = Arrangement.spacedBy(8.dp),
                 contentPadding = PaddingValues(bottom = 78.dp),
@@ -797,7 +883,7 @@ fun CleanIpScannerScreen(
                                 if (isPicked) Icon(Icons.Outlined.Check, null, tint = p.onAccent, modifier = Modifier.size(13.dp))
                             }
 
-                            Column(verticalArrangement = Arrangement.spacedBy(2.dp), modifier = Modifier.weight(1f)) {
+                            Column(verticalArrangement = Arrangement.spacedBy(3.dp), modifier = Modifier.weight(1f)) {
                                 LtrContent {
                                     Text(
                                         text = "${hit.ip}:${hit.port}",
@@ -808,24 +894,47 @@ fun CleanIpScannerScreen(
                                         overflow = TextOverflow.Ellipsis
                                     )
                                 }
-                                LtrContent {
-                                    val metaLine = buildString {
-                                        append(hit.colo.ifBlank { hit.platform })
-                                        if (hit.jitterMs > 0) append(" • ±${hit.jitterMs}ms")
-                                        if (hit.subnet.isNotBlank()) append(" • ${hit.subnet}")
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(5.dp)
+                                ) {
+                                    // Prominent Auto-Detected Datacenter Pill
+                                    Box(
+                                        contentAlignment = Alignment.Center,
+                                        modifier = Modifier
+                                            .alanNeuInset(cornerRadius = 6.dp, accented = idx == 0)
+                                            .padding(horizontal = 6.dp, vertical = 2.dp)
+                                    ) {
+                                        LtrContent {
+                                            Text(
+                                                text = hit.platform.ifBlank { "Edge" },
+                                                color = p.accentGold,
+                                                fontWeight = FontWeight.ExtraBold,
+                                                fontSize = 9.2.sp,
+                                                maxLines = 1
+                                            )
+                                        }
                                     }
-                                    Text(
-                                        text = metaLine,
-                                        color = p.textMuted,
-                                        fontSize = 9.8.sp,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
+                                    LtrContent {
+                                        val extra = buildString {
+                                            if (hit.colo.isNotBlank()) append(hit.colo)
+                                            if (hit.jitterMs > 0) append(" • ±${hit.jitterMs}ms")
+                                        }
+                                        if (extra.isNotBlank()) {
+                                            Text(
+                                                text = extra,
+                                                color = p.textMuted,
+                                                fontSize = 9.4.sp,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        }
+                                    }
                                 }
                             }
                         }
 
-                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
                             Box(
                                 contentAlignment = Alignment.Center,
                                 modifier = Modifier
@@ -837,7 +946,7 @@ fun CleanIpScannerScreen(
                                         text = "${hit.latencyMs}ms",
                                         color = if (hit.latencyMs <= 160) p.emerald else p.accentGold,
                                         fontWeight = FontWeight.ExtraBold,
-                                        fontSize = 11.sp
+                                        fontSize = 10.8.sp
                                     )
                                 }
                             }
@@ -858,6 +967,73 @@ fun CleanIpScannerScreen(
                                     .padding(horizontal = 9.dp)
                             ) {
                                 Text("تزریق", color = p.accentGold, fontWeight = FontWeight.ExtraBold, fontSize = 10.sp)
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Datacenter Dropdown Modal (Populated dynamically from GitHub Raw [TAG] blocks!)
+            if (showDatacenterPicker) {
+                Dialog(onDismissRequest = { showDatacenterPicker = false }) {
+                    CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
+                        Column(
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(max = 520.dp)
+                                .alanLiquidGlass(highlighted = true, cornerRadius = 24.dp)
+                                .padding(15.dp)
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Text("انتخاب دیتاسنتر هدف اسکن", color = p.accentGold, fontWeight = FontWeight.ExtraBold, fontSize = 13.5.sp)
+                                AlanNeuIconButton(Icons.Outlined.Close, p.textSecondary, 30.dp) {
+                                    showDatacenterPicker = false
+                                }
+                            }
+                            Column(
+                                verticalArrangement = Arrangement.spacedBy(6.dp),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .verticalScroll(rememberScrollState())
+                            ) {
+                                datacenterOptions.forEach { tag ->
+                                    val isSel = selectedPlatform.equals(tag, ignoreCase = true)
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .then(
+                                                if (isSel) Modifier.alanNeuInset(cornerRadius = 12.dp, accented = true)
+                                                else Modifier.alanGlassCard(cornerRadius = 12.dp)
+                                            )
+                                            .alanSpringClickable {
+                                                selectedPlatform = tag
+                                                if (tag.equals("CUSTOM", true)) {
+                                                    sourceMode = "custom"
+                                                } else if (sourceMode == "custom") {
+                                                    sourceMode = "github"
+                                                }
+                                                showDatacenterPicker = false
+                                            }
+                                            .padding(horizontal = 12.dp, vertical = 10.dp)
+                                    ) {
+                                        Text(
+                                            text = CleanIpScannerEngine.datacenterDisplayName(tag),
+                                            color = if (isSel) p.accentGold else p.textPrimary,
+                                            fontWeight = if (isSel) FontWeight.ExtraBold else FontWeight.SemiBold,
+                                            fontSize = 12.sp
+                                        )
+                                        if (isSel) {
+                                            Icon(Icons.Outlined.Check, null, tint = p.emerald, modifier = Modifier.size(16.dp))
+                                        }
+                                    }
+                                }
                             }
                         }
                     }

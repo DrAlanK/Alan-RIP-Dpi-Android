@@ -146,6 +146,8 @@ fun AlanMainScreen(
     val installedApps by controller.installedApps.collectAsState()
     val hardwareHealth by controller.hardwareHealth.collectAsStateWithLifecycle()
     val appUpdateInfo by controller.appUpdateInfo.collectAsStateWithLifecycle()
+    val cloudRepoSpeedRows by controller.cloudRepoSpeedRows.collectAsStateWithLifecycle()
+    val cloudRepoSpeedState by controller.cloudRepoSpeedState.collectAsStateWithLifecycle()
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
 
@@ -419,7 +421,13 @@ fun AlanMainScreen(
                                 onOpenSplitTunnelDialog = { showSplitTunnelDialog = true },
                                 onOpenDohScanner = { selectTab(3) },
                                 onReconnect = { controller.reconnectActiveTunnel() },
-                                onPingActiveTarget = { controller.pingActiveTarget() }
+                                onPingActiveTarget = { controller.pingActiveTarget() },
+                                cloudRepoSpeedRows = cloudRepoSpeedRows,
+                                cloudRepoSpeedState = cloudRepoSpeedState,
+                                onSelectAutoTransport = { tr -> controller.updateSettings(mapOf("preferredAutoTransport" to tr)) },
+                                onStartCloudRepoSpeedTest = { cFilter, tFilter -> controller.startCloudRepoSpeedTest(cFilter, tFilter) },
+                                onStopCloudRepoSpeedTest = { controller.stopCloudRepoSpeedTest() },
+                                onConnectCloudRepoSpeedRow = { row -> controller.connectCloudRepoSpeedRow(row) }
                             )
                             1 -> ProfilesTabScreen(
                                 profiles = profiles,
@@ -529,8 +537,8 @@ fun AlanMainScreen(
                                 onStartScan = { srcMode, customRanges, port, maxHits ->
                                     controller.startCleanIpScan(srcMode, customRanges, port, maxHits)
                                 },
-                                onStartUniversalScan = { plat, srcMode, customTargets, portsCsv, customSni, maxHits ->
-                                    controller.startUniversalIpScan(plat, srcMode, customTargets, portsCsv, customSni, maxHits)
+                                onStartUniversalScan = { plat, srcMode, customTargets, portsCsv, customSni, maxHits, gentle, workers, timeoutMs, probes, delayMs ->
+                                    controller.startUniversalIpScan(plat, srcMode, customTargets, portsCsv, customSni, maxHits, gentle, workers, timeoutMs, probes, delayMs)
                                 },
                                 onStopScan = { controller.stopCleanIpScan() },
                                 onRefreshGithubSubnets = { controller.refreshSubnetsFromGithub() },
@@ -553,7 +561,9 @@ fun AlanMainScreen(
                                 onAutoDetectBestMethod = { controller.autoDetectBestMethod() },
                                 onReplaceSettings = { controller.updateSettings(it) },
                                 onPatchSettings = { controller.updateSettings(it) },
-                                onOpenSplitTunnelDialog = { showSplitTunnelDialog = true }
+                                onOpenSplitTunnelDialog = { showSplitTunnelDialog = true },
+                                onExportFullBackup = { controller.exportFullBackupJson() },
+                                onImportFullBackup = { raw -> controller.importFullBackupJson(raw) }
                             )
                             5 -> XraySettingsScreen(
                                 settings = settings,

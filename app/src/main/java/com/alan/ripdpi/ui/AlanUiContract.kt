@@ -143,6 +143,7 @@ data class EngineSettings(
     val subnetsRepoUrl: String = "https://raw.githubusercontent.com/DrAlanK/Alan-RIP-Dpi-Android/main/subnets.txt",
     val autoCleanIpForCf: Boolean = true,
     val preferredAutoCountry: String = "AUTO",
+    val preferredAutoTransport: String = "ALL",
     val autoRenameOnScan: Boolean = true,
     val bridgePort: Int = 20809,
     val tunnelMode: String = "VPN",
@@ -227,7 +228,12 @@ data class CleanIpScanState(
     val loadedSubnetsCount: Int = 22,
     val platform: String = "cloudflare",
     val portsCsv: String = "443",
-    val customSni: String = ""
+    val customSni: String = "",
+    val gentleMode: Boolean = false,
+    val availableDatacenters: List<String> = listOf(
+        "ALL", "CLOUDFLARE", "AKAMAI", "FASTLY_RAILWAY", "CLOUDFRONT",
+        "GCORE", "ARVAN", "EDGIO", "BUNNY", "GOOGLE_GCP", "AZURE", "CUSTOM"
+    )
 )
 
 data class RepoLocationOption(
@@ -275,6 +281,28 @@ data class InstalledAppUiItem(
     val appName: String,
     val isSystemApp: Boolean = false,
     val isSelected: Boolean = false
+)
+
+data class CloudRepoSpeedRow(
+    val id: String,
+    val name: String,
+    val rawUri: String,
+    val protocol: String,
+    val transport: String,
+    val security: String,
+    val countryCode: String,
+    val countryNameFa: String,
+    val hostPort: String,
+    val pingMs: Int = 0,
+    val downloadKbps: Double = 0.0,
+    val uploadKbps: Double = 0.0,
+    val boundVector: String = "VEC-27"
+)
+
+data class CloudRepoSpeedUiState(
+    val isRunning: Boolean = false,
+    val percent: Int = 0,
+    val summary: String = "برای تست سرعت واقعی سرورهای مخزن گیت‌هاب کلیک کنید"
 )
 
 interface AlanEngineController {
@@ -370,7 +398,12 @@ interface AlanEngineController {
         customTargets: String,
         portsCsv: String,
         customSni: String,
-        maxResults: Int = 25
+        maxResults: Int = 25,
+        gentleMode: Boolean = false,
+        workers: Int = 20,
+        timeoutMs: Int = 1800,
+        probeCount: Int = 2,
+        delayMs: Int = 0
     ) {
         val firstPort = portsCsv.split(",", " ", ";").mapNotNull { it.trim().toIntOrNull() }.firstOrNull() ?: 443
         startCleanIpScan(sourceMode, customTargets, firstPort, maxResults)
@@ -463,6 +496,17 @@ interface AlanEngineController {
     fun dismissUpdatePopup() {}
     fun pingActiveTarget() {}
     fun clearDnsCache(): Int = 0
+
+    val cloudRepoSpeedRows: StateFlow<List<CloudRepoSpeedRow>>
+        get() = MutableStateFlow(emptyList())
+    val cloudRepoSpeedState: StateFlow<CloudRepoSpeedUiState>
+        get() = MutableStateFlow(CloudRepoSpeedUiState())
+
+    fun startCloudRepoSpeedTest(countryFilter: String = "ALL", transportFilter: String = "ALL") {}
+    fun stopCloudRepoSpeedTest() {}
+    fun connectCloudRepoSpeedRow(row: CloudRepoSpeedRow) {}
+    fun exportFullBackupJson(): String = ""
+    fun importFullBackupJson(rawJson: String): Pair<Boolean, String> = false to "پشتیبانی نشده"
     fun setAppForeground(inForeground: Boolean) {}
 }
 

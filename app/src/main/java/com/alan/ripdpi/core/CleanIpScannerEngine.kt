@@ -10,6 +10,7 @@ import com.alan.ripdpi.vpn.AlanVpnService
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.isActive
@@ -70,6 +71,224 @@ class CleanIpScannerEngine(context: Context) {
 
         // Updated 23 ACTIVE_EDGE_SUBNETS (/24) from clean_ip_3.py
         
+        
+        const val DEFAULT_CATEGORIZED_SUBNETS_RAW: String = """# Alan-RIP-Dpi v2.3.0 Categorized Global Edge & CDN IPv4 Database
+# Each [TAG] block is parsed automatically by the app from GitHub Raw into the Datacenter Dropdown.
+
+[CLOUDFLARE]
+173.245.48.0/20
+103.21.244.0/22
+103.22.200.0/22
+103.31.4.0/22
+141.101.64.0/18
+108.162.192.0/18
+190.93.240.0/20
+188.114.96.0/20
+197.234.240.0/22
+198.41.128.0/17
+162.158.0.0/15
+162.159.0.0/16
+104.16.0.0/13
+104.24.0.0/14
+172.64.0.0/13
+172.64.148.0/24
+172.64.150.0/24
+172.64.152.0/24
+172.64.154.0/24
+172.64.155.0/24
+172.64.156.0/24
+172.64.158.0/24
+172.66.40.0/24
+172.66.43.0/24
+172.67.0.0/16
+131.0.72.0/22
+
+[AKAMAI]
+23.32.0.0/11
+23.64.0.0/14
+23.192.0.0/11
+104.64.0.0/10
+184.24.0.0/13
+184.50.0.0/15
+184.84.0.0/14
+2.16.0.0/13
+95.100.0.0/15
+96.6.0.0/15
+96.16.0.0/15
+173.222.0.0/15
+172.224.0.0/12
+69.192.0.0/16
+72.246.0.0/15
+88.221.0.0/16
+92.122.0.0/15
+118.214.0.0/16
+23.0.0.0/12
+
+[FASTLY_RAILWAY]
+66.33.22.0/24
+151.101.0.0/16
+199.232.0.0/16
+146.75.0.0/17
+23.235.32.0/20
+43.249.72.0/22
+103.244.50.0/24
+103.245.222.0/23
+103.245.224.0/24
+104.156.80.0/20
+140.248.64.0/18
+140.248.128.0/17
+157.52.64.0/18
+167.82.0.0/17
+167.82.128.0/20
+172.111.64.0/18
+185.31.16.0/22
+199.27.72.0/21
+
+[CLOUDFRONT]
+13.32.0.0/15
+13.35.0.0/16
+13.224.0.0/14
+13.249.0.0/16
+18.64.0.0/14
+18.154.0.0/15
+18.160.0.0/15
+18.172.0.0/15
+18.238.0.0/15
+52.84.0.0/15
+52.222.128.0/17
+54.182.0.0/16
+54.192.0.0/16
+54.230.0.0/16
+64.252.64.0/18
+65.8.0.0/16
+70.132.0.0/18
+99.84.0.0/16
+99.86.0.0/16
+108.138.0.0/15
+108.156.0.0/14
+130.176.0.0/16
+143.204.0.0/16
+144.220.0.0/16
+204.246.164.0/22
+205.251.192.0/19
+
+[GCORE]
+92.223.64.0/18
+92.223.96.0/20
+92.223.112.0/20
+5.188.184.0/22
+92.38.128.0/17
+199.247.0.0/19
+95.85.0.0/20
+185.158.112.0/22
+193.142.146.0/24
+
+[ARVAN]
+185.143.232.0/22
+185.143.233.0/24
+185.143.234.0/24
+185.143.235.0/24
+92.114.16.80/28
+2.146.0.0/28
+46.102.128.0/28
+185.228.238.0/28
+94.182.182.0/28
+185.17.115.0/28
+5.213.255.0/28
+
+[EDGIO]
+72.21.80.0/20
+93.184.216.0/24
+93.184.220.0/24
+117.18.232.0/21
+152.195.0.0/16
+152.199.0.0/16
+192.229.128.0/17
+68.232.32.0/20
+
+[BUNNY]
+89.187.160.0/19
+185.93.1.0/24
+185.93.2.0/24
+185.152.64.0/22
+143.244.32.0/19
+169.150.196.0/22
+195.181.160.0/20
+37.19.192.0/19
+
+[GOOGLE_GCP]
+34.64.0.0/10
+34.128.0.0/10
+35.184.0.0/13
+35.192.0.0/12
+35.224.0.0/12
+35.240.0.0/13
+142.250.0.0/15
+172.217.0.0/16
+216.58.192.0/19
+
+[AZURE]
+13.107.213.0/24
+13.107.246.0/24
+20.36.0.0/14
+20.40.0.0/13
+20.64.0.0/10
+40.90.23.0/24
+52.168.0.0/13
+147.243.0.0/16"""
+
+        fun parseCategorizedSubnetsText(raw: String): LinkedHashMap<String, MutableList<String>> {
+            val map = LinkedHashMap<String, MutableList<String>>()
+            var currentTag = "CLOUDFLARE"
+            val cidrRegex = Regex("""^(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}/\d{1,2})$""")
+            val tagRegex = Regex("""^\[([A-Za-z0-9_\-]+)\]$""")
+
+            raw.lineSequence().forEach { rawLine ->
+                val clean = rawLine.substringBefore("#").substringBefore("//").trim()
+                if (clean.isEmpty()) return@forEach
+                val tm = tagRegex.matchEntire(clean)
+                if (tm != null) {
+                    currentTag = tm.groupValues[1].trim().uppercase(Locale.US)
+                    map.getOrPut(currentTag) { ArrayList() }
+                    return@forEach
+                }
+                val token = clean.split(" ", "\t", ",").firstOrNull()?.trim().orEmpty()
+                if (cidrRegex.matches(token)) {
+                    map.getOrPut(currentTag) { ArrayList() }.add(token)
+                }
+            }
+            return map
+        }
+
+        fun datacenterDisplayName(tag: String): String = when (tag.trim().uppercase(Locale.US)) {
+            "ALL" -> "همه دیتاسنترها (ترکیبی)"
+            "CLOUDFLARE", "CF" -> "Cloudflare"
+            "AKAMAI" -> "Akamai"
+            "FASTLY_RAILWAY", "RAILWAY", "FASTLY" -> "Fastly / Railway"
+            "CLOUDFRONT", "AWS" -> "AWS CloudFront"
+            "GCORE" -> "Gcore"
+            "ARVAN" -> "ArvanCloud"
+            "EDGIO" -> "Edgio / Edgecast"
+            "BUNNY" -> "BunnyCDN"
+            "GOOGLE_GCP", "GCP" -> "Google Cloud / GCP"
+            "AZURE" -> "Microsoft Azure"
+            "CUSTOM" -> "دلخواه / هر IP"
+            else -> tag.trim().uppercase(Locale.US)
+        }
+
+        fun defaultSniForPlatformV2(platform: String): String = when (platform.trim().uppercase(Locale.US)) {
+            "AKAMAI" -> "www.akamai.com"
+            "FASTLY_RAILWAY", "RAILWAY", "FASTLY" -> "railway.app"
+            "GCORE" -> "gcore.com"
+            "CLOUDFRONT", "AWS" -> "aws.amazon.com"
+            "ARVAN" -> "arvancloud.ir"
+            "EDGIO" -> "www.edg.io"
+            "BUNNY" -> "bunny.net"
+            "GOOGLE_GCP", "GCP" -> "www.google.com"
+            "AZURE" -> "www.microsoft.com"
+            else -> "speed.cloudflare.com"
+        }
+
         val RAILWAY_FASTLY_SUBNETS: List<String> = listOf(
             "66.33.22.0/24",
             "151.101.0.0/20",
@@ -1349,6 +1568,422 @@ class CleanIpScannerEngine(context: Context) {
             if (finalResults.isNotEmpty() && platLow == "cloudflare") {
                 synchronized(verifiedPool) {
                     for (h in finalResults) {
+                        verifiedPool.removeAll { it.ip == h.ip && it.port == h.port }
+                        verifiedPool.add(h)
+                    }
+                    verifiedPool.sortBy { it.latencyMs }
+                    while (verifiedPool.size > 40) verifiedPool.removeAt(verifiedPool.lastIndex)
+                }
+                saveCachedCleanHits()
+            }
+            finalResults
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: Throwable) {
+            emptyList()
+        }
+    }
+
+
+    @Volatile
+    private var categorizedSubnetsCache: LinkedHashMap<String, List<String>> = buildDefaultCategorizedMap()
+
+    private fun buildDefaultCategorizedMap(): LinkedHashMap<String, List<String>> {
+        val parsed = parseCategorizedSubnetsText(DEFAULT_CATEGORIZED_SUBNETS_RAW)
+        val out = LinkedHashMap<String, List<String>>()
+        parsed.forEach { (k, v) -> if (v.isNotEmpty()) out[k] = v.distinct() }
+        return out
+    }
+
+    fun getAvailableDatacenterTags(): List<String> {
+        val tags = ArrayList<String>()
+        tags.add("ALL")
+        categorizedSubnetsCache.keys.forEach { if (it !in tags) tags.add(it) }
+        if ("CUSTOM" !in tags) tags.add("CUSTOM")
+        return tags
+    }
+
+    fun getSubnetsForDatacenterTag(tag: String): List<String> {
+        val key = tag.trim().uppercase(Locale.US)
+        if (key == "ALL") {
+            val mixed = ArrayList<String>()
+            categorizedSubnetsCache.values.forEach { list ->
+                mixed.addAll(list.take(8))
+            }
+            return mixed.distinct()
+        }
+        categorizedSubnetsCache[key]?.takeIf { it.isNotEmpty() }?.let { return it }
+        return when (key) {
+            "RAILWAY", "FASTLY" -> categorizedSubnetsCache["FASTLY_RAILWAY"] ?: RAILWAY_FASTLY_SUBNETS
+            "AWS" -> categorizedSubnetsCache["CLOUDFRONT"] ?: CLOUDFRONT_SUBNETS
+            else -> defaultSubnetsForPlatform(key)
+        }
+    }
+
+
+    private val repoFetchClient: OkHttpClient by lazy {
+        val sf = object : SocketFactory() {
+            override fun createSocket() = createProtectedRawSocket()
+            override fun createSocket(h: String?, p: Int) = createProtectedRawSocket().apply { connect(InetSocketAddress(h, p), 3500) }
+            override fun createSocket(h: String?, p: Int, lh: java.net.InetAddress?, lp: Int) = createProtectedRawSocket().apply { connect(InetSocketAddress(h, p), 3500) }
+            override fun createSocket(h: java.net.InetAddress?, p: Int) = createProtectedRawSocket().apply { connect(InetSocketAddress(h, p), 3500) }
+            override fun createSocket(a: java.net.InetAddress?, p: Int, la: java.net.InetAddress?, lp: Int) = createProtectedRawSocket().apply { connect(InetSocketAddress(a, p), 3500) }
+        }
+        OkHttpClient.Builder()
+            .socketFactory(sf)
+            .connectTimeout(4000, TimeUnit.MILLISECONDS)
+            .readTimeout(5000, TimeUnit.MILLISECONDS)
+            .retryOnConnectionFailure(false)
+            .build()
+    }
+
+    suspend fun fetchCategorizedSubnetsFromGithub(repoUrl: String = DEFAULT_GITHUB_SUBNETS_URL): Map<String, List<String>> =
+        withContext(Dispatchers.IO) {
+            try {
+                val url = repoUrl.trim().ifBlank { DEFAULT_GITHUB_SUBNETS_URL }
+                val req = Request.Builder().url(url).header("User-Agent", "Alan-RIP-Dpi/2.3.0").get().build()
+                val raw = repoFetchClient.newCall(req).execute().use { resp ->
+                    if (resp.isSuccessful) resp.body?.string().orEmpty() else ""
+                }
+                if (raw.isNotBlank()) {
+                    val parsed = parseCategorizedSubnetsText(raw)
+                    if (parsed.isNotEmpty()) {
+                        val merged = buildDefaultCategorizedMap()
+                        parsed.forEach { (k, v) ->
+                            if (v.isNotEmpty()) merged[k] = v.distinct()
+                        }
+                        categorizedSubnetsCache = merged
+                        return@withContext merged
+                    }
+                }
+            } catch (_: Throwable) {
+            }
+            categorizedSubnetsCache
+        }
+
+    /**
+     * Automatically identifies which datacenter ANY IPv4 belongs to via CIDR range matching
+     * across all categorized blocks (Cloudflare, Akamai, Fastly/Railway, CloudFront, Gcore, Arvan, Edgio, Bunny, GCP, Azure).
+     */
+    fun identifyDatacenterByIpCidr(ip: String): String {
+        val ipVal = ipv4ToLong(ip.trim()) ?: return "Unknown DC"
+        for ((tag, cidrs) in categorizedSubnetsCache) {
+            for (cidr in cidrs) {
+                val slash = cidr.indexOf('/')
+                if (slash <= 0) continue
+                val netIp = ipv4ToLong(cidr.substring(0, slash)) ?: continue
+                val prefix = cidr.substring(slash + 1).toIntOrNull() ?: continue
+                if (prefix !in 0..32) continue
+                val mask = if (prefix == 0) 0L else (-1L shl (32 - prefix)) and 0xFFFFFFFFL
+                if ((ipVal and mask) == (netIp and mask)) {
+                    return datacenterDisplayName(tag)
+                }
+            }
+        }
+        return "Custom / ISP Edge"
+    }
+
+    private fun detectDatacenterFromHeadersAndIp(ip: String, responseText: String, fallbackTag: String): Pair<String, String> {
+        val low = responseText.lowercase(Locale.US)
+        val cidrDc = identifyDatacenterByIpCidr(ip)
+
+        return when {
+            low.contains("cf-ray:") || low.contains("server: cloudflare") || low.contains("fl=") -> {
+                val ray = Regex("""cf-ray:\s*[^\r\n-]+-([A-Za-z]{3})""", RegexOption.IGNORE_CASE)
+                    .find(responseText)?.groupValues?.getOrNull(1)?.uppercase(Locale.US)
+                    ?: extractColo(responseText).takeIf { it != "CF" }
+                "Cloudflare" to (ray ?: "CF")
+            }
+            low.contains("akamaighost") || low.contains("x-akamai") || low.contains("akamai") -> {
+                "Akamai" to "AKAMAI"
+            }
+            low.contains("railway") -> {
+                "Fastly / Railway" to "RAILWAY"
+            }
+            low.contains("fastly") || low.contains("x-served-by: cache-") -> {
+                val pop = Regex("""cache-([a-z0-9]+)""", RegexOption.IGNORE_CASE)
+                    .find(responseText)?.groupValues?.getOrNull(1)?.uppercase(Locale.US)
+                "Fastly / Railway" to (pop ?: "FASTLY")
+            }
+            low.contains("cloudfront") || low.contains("x-amz-cf-") -> {
+                val pop = Regex("""x-amz-cf-pop:\s*([A-Za-z0-9]+)""", RegexOption.IGNORE_CASE)
+                    .find(responseText)?.groupValues?.getOrNull(1)?.uppercase(Locale.US)
+                "AWS CloudFront" to (pop ?: "AWS-CF")
+            }
+            low.contains("gcore") || low.contains("x-id:") -> {
+                "Gcore" to "GCORE"
+            }
+            low.contains("arvan") -> {
+                "ArvanCloud" to "ARVAN"
+            }
+            low.contains("bunnycdn") || low.contains("server: bunny") -> {
+                "BunnyCDN" to "BUNNY"
+            }
+            low.contains("ecacc") || low.contains("edgio") || low.contains("ecs (") -> {
+                "Edgio" to "EDGIO"
+            }
+            low.contains("server: gws") || low.contains("server: esf") || low.contains("server: sffe") -> {
+                "Google Cloud / GCP" to "GCP"
+            }
+            low.contains("x-azure-ref") || low.contains("server: microsoft") -> {
+                "Microsoft Azure" to "AZURE"
+            }
+            cidrDc != "Custom / ISP Edge" -> {
+                cidrDc to "TLS-OK"
+            }
+            else -> {
+                val fb = if (fallbackTag.equals("ALL", true) || fallbackTag.equals("CUSTOM", true)) {
+                    "Custom Edge"
+                } else {
+                    datacenterDisplayName(fallbackTag)
+                }
+                fb to "HTTP-OK"
+            }
+        }
+    }
+
+    private fun deepAdaptiveProbe(
+        ip: String,
+        port: Int,
+        platformTag: String,
+        probeSni: String,
+        timeoutMs: Int,
+        probeCount: Int,
+        delayMs: Int
+    ): Triple<EdgeVerifyOutcome, String, String>? {
+        val cidrGuess = identifyDatacenterByIpCidr(ip)
+        val isCfIp = platformTag.equals("CLOUDFLARE", true) || cidrGuess == "Cloudflare"
+        val isPlainHttp = port in setOf(80, 8080, 8880, 2052, 2082, 2086, 2095)
+        val sniHost = probeSni.trim().ifBlank {
+            if (isCfIp) "speed.cloudflare.com" else defaultSniForPlatformV2(
+                if (cidrGuess != "Custom / ISP Edge") cidrGuess else platformTag
+            )
+        }
+        val path = if (isCfIp) "/cdn-cgi/trace" else "/"
+        val method = if (isCfIp) "GET" else "HEAD"
+        val crlf = "\r\n"
+        val reqBytes = (
+            "$method $path HTTP/1.1" + crlf +
+                "Host: " + sniHost + crlf +
+                "User-Agent: Mozilla/5.0" + crlf +
+                "Connection: close" + crlf + crlf
+            ).toByteArray(Charsets.US_ASCII)
+
+        val probes = probeCount.coerceIn(1, 5)
+        val samples = ArrayList<Int>(probes)
+        var detectedDc = cidrGuess
+        var detectedPop = "OK"
+
+        for (attempt in 0 until probes) {
+            if (attempt > 0 && delayMs > 0) {
+                try {
+                    val jitter = kotlin.random.Random.nextInt(0, (delayMs / 2).coerceAtLeast(15))
+                    Thread.sleep((delayMs + jitter).toLong())
+                } catch (_: InterruptedException) {
+                    return null
+                }
+            }
+            val rawSock = createProtectedRawSocket()
+            rawSock.soTimeout = timeoutMs
+            try {
+                val t0 = System.nanoTime()
+                rawSock.connect(InetSocketAddress(ip, port), timeoutMs)
+                val rxBytes: ByteArray = if (isPlainHttp) {
+                    val out = rawSock.getOutputStream()
+                    out.write(reqBytes)
+                    out.flush()
+                    val buf = ByteArray(1024)
+                    val n = rawSock.getInputStream().read(buf)
+                    if (n > 0) buf.copyOf(n) else ByteArray(0)
+                } else {
+                    tlsBioTraceProbe(rawSock, sniHost, port, reqBytes)
+                }
+                if (rxBytes.isEmpty()) return null
+                val text = String(rxBytes, Charsets.ISO_8859_1)
+                if (!text.contains("HTTP/", ignoreCase = true) && !text.contains("fl=")) return null
+
+                val (dcName, popTag) = detectDatacenterFromHeadersAndIp(ip, text, platformTag)
+                detectedDc = dcName
+                detectedPop = popTag
+                val elapsed = ((System.nanoTime() - t0) / 1_000_000L).toInt().coerceAtLeast(1)
+                samples.add(elapsed)
+            } catch (_: Throwable) {
+                return null
+            } finally {
+                try { rawSock.close() } catch (_: Throwable) {}
+            }
+        }
+
+        if (samples.isEmpty()) return null
+        val avg = samples.sum() / samples.size
+        val jitter = if (samples.size >= 2) (samples.max() - samples.min()) else 0
+        val outcome = EdgeVerifyOutcome(avg + jitter * 2, avg, jitter, detectedPop)
+        return Triple(outcome, detectedDc, detectedPop)
+    }
+
+    /**
+     * Upgraded Universal Scanner supporting:
+     * - Gentle Mode (anti-ISP-block pacing with low workers + randomized delay)
+     * - Custom workers, timeoutMs, probeCount, delayMs
+     * - Automatic Datacenter identification for EVERY IP (Cloudflare, Akamai, Fastly/Railway, CloudFront, Gcore, Arvan, Edgio, Bunny, GCP, Azure, Custom)
+     */
+    suspend fun scanUniversalIpsTuned(
+        platformTag: String,
+        subnets: List<String>,
+        explicitTargets: List<Pair<String, Int?>> = emptyList(),
+        ports: List<Int> = listOf(443),
+        customSni: String = "",
+        maxResults: Int = 25,
+        totalCandidates: Int = 180,
+        gentleMode: Boolean = false,
+        workers: Int = 20,
+        timeoutMs: Int = 1800,
+        probeCount: Int = 2,
+        delayMs: Int = 0,
+        onProgress: (percent: Int, tested: Int, total: Int, hitsCount: Int) -> Unit,
+        onHitUpdate: (List<CleanIpHit>) -> Unit
+    ): List<CleanIpHit> = withContext(Dispatchers.IO) {
+        val portList = ports.filter { it in 1..65535 }.distinct().ifEmpty { listOf(443) }
+        val effWorkers = if (gentleMode) workers.coerceIn(1, 5) else workers.coerceIn(2, 40)
+        val effTimeout = if (gentleMode) timeoutMs.coerceIn(1400, 6000) else timeoutMs.coerceIn(450, 6000)
+        val effProbes = probeCount.coerceIn(1, 5)
+        val effDelay = if (gentleMode) delayMs.coerceAtLeast(240).coerceAtMost(1500) else delayMs.coerceIn(0, 1500)
+        val effCandidates = if (gentleMode) totalCandidates.coerceAtMost(96) else totalCandidates.coerceIn(30, 260)
+
+        val candidates = ArrayList<Triple<String, Int, String>>()
+        val seenCand = HashSet<String>()
+
+        for ((ip, fixedPort) in explicitTargets) {
+            val targetPorts = if (fixedPort != null) listOf(fixedPort) else portList
+            for (p in targetPorts) {
+                if (seenCand.add("$ip:$p")) {
+                    candidates.add(Triple(ip, p, "direct"))
+                }
+            }
+        }
+
+        val remainingBudget = (effCandidates - candidates.size).coerceAtLeast(if (subnets.isNotEmpty() && candidates.isEmpty()) 80 else 0)
+        if (subnets.isNotEmpty() && remainingBudget > 0) {
+            val perPortCount = (remainingBudget / portList.size).coerceIn(16, 200)
+            val sampled = sampleCandidateIps(subnets, perPortCount)
+            for ((ip, cidr) in sampled) {
+                for (p in portList) {
+                    if (seenCand.add("$ip:$p")) {
+                        candidates.add(Triple(ip, p, cidr))
+                    }
+                }
+            }
+        }
+
+        if (candidates.isEmpty()) return@withContext emptyList()
+
+        val tcpSem = Semaphore(effWorkers)
+        data class TcpWin(val tcpMs: Int, val ip: String, val port: Int, val cidr: String)
+        val tcpWinners = Collections.synchronizedList(ArrayList<TcpWin>())
+        var tcpDone = 0
+        val totalPool = candidates.size
+
+        try {
+            coroutineScope {
+                candidates.map { (ip, port, cidr) ->
+                    async {
+                        if (!isActive) return@async
+                        tcpSem.withPermit {
+                            if (!isActive) return@withPermit
+                            if (effDelay > 0) {
+                                val sleepJit = effDelay + kotlin.random.Random.nextInt(0, (effDelay / 2).coerceAtLeast(35))
+                                delay(sleepJit.toLong())
+                            }
+                            val rtt = fastTcpPingBlocking(ip, port, effTimeout.coerceAtMost(2400))
+                            synchronized(tcpWinners) {
+                                tcpDone++
+                                if (rtt >= 0) {
+                                    tcpWinners.add(TcpWin(rtt, ip, port, cidr))
+                                }
+                                val pct = (8 + ((tcpDone * 52) / totalPool)).coerceIn(8, 60)
+                                onProgress(pct, tcpDone, totalPool, tcpWinners.size)
+                            }
+                        }
+                    }
+                }.awaitAll()
+            }
+
+            if (tcpWinners.isEmpty()) return@withContext emptyList()
+
+            val shortlist = synchronized(tcpWinners) {
+                tcpWinners.sortedBy { it.tcpMs }.take(minOf(36, maxResults + 12))
+            }
+
+            val verifySem = Semaphore((effWorkers / 2).coerceIn(1, 10))
+            val verifiedHits = Collections.synchronizedList(ArrayList<Pair<Int, CleanIpHit>>())
+            var vDone = 0
+
+            coroutineScope {
+                shortlist.map { item ->
+                    async {
+                        if (!isActive) return@async
+                        verifySem.withPermit {
+                            if (!isActive) return@withPermit
+                            if (effDelay > 0) {
+                                delay((effDelay / 2).toLong())
+                            }
+                            val res = deepAdaptiveProbe(
+                                ip = item.ip,
+                                port = item.port,
+                                platformTag = platformTag,
+                                probeSni = customSni,
+                                timeoutMs = effTimeout,
+                                probeCount = effProbes,
+                                delayMs = effDelay
+                            )
+                            synchronized(verifiedHits) {
+                                vDone++
+                                if (res != null) {
+                                    val (outcome, dcName, popTag) = res
+                                    val hit = CleanIpHit(
+                                        ip = item.ip,
+                                        port = item.port,
+                                        latencyMs = outcome.avgRttMs,
+                                        subnet = item.cidr,
+                                        colo = popTag,
+                                        jitterMs = outcome.jitterMs,
+                                        platform = dcName
+                                    )
+                                    verifiedHits.add(outcome.score to hit)
+                                    val live = verifiedHits.sortedBy { it.first }.map { it.second }.take(maxResults)
+                                    onHitUpdate(live)
+                                }
+                                val pct = (60 + ((vDone * 40) / shortlist.size.coerceAtLeast(1))).coerceIn(60, 100)
+                                onProgress(pct, vDone, shortlist.size, verifiedHits.size)
+                            }
+                        }
+                    }
+                }.awaitAll()
+            }
+
+            val finalResults: List<CleanIpHit> = synchronized(verifiedHits) {
+                if (verifiedHits.isNotEmpty()) {
+                    verifiedHits.sortedBy { it.first }.map { it.second }.take(maxResults)
+                } else {
+                    shortlist.take(maxResults).map { w ->
+                        CleanIpHit(
+                            ip = w.ip,
+                            port = w.port,
+                            latencyMs = w.tcpMs,
+                            subnet = w.cidr,
+                            colo = "TCP",
+                            jitterMs = 0,
+                            platform = identifyDatacenterByIpCidr(w.ip)
+                        )
+                    }
+                }
+            }
+            onHitUpdate(finalResults)
+
+            val cfOnly = finalResults.filter { it.platform.equals("Cloudflare", ignoreCase = true) }
+            if (cfOnly.isNotEmpty()) {
+                synchronized(verifiedPool) {
+                    for (h in cfOnly) {
                         verifiedPool.removeAll { it.ip == h.ip && it.port == h.port }
                         verifiedPool.add(h)
                     }

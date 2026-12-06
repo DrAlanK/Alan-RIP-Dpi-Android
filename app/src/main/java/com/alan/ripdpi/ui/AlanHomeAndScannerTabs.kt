@@ -112,7 +112,13 @@ fun HomeTabScreen(
     onOpenSplitTunnelDialog: () -> Unit = {},
     onOpenDohScanner: () -> Unit = {},
     onReconnect: () -> Unit = onToggleConnection,
-    onPingActiveTarget: () -> Unit = {}
+    onPingActiveTarget: () -> Unit = {},
+    cloudRepoSpeedRows: List<CloudRepoSpeedRow> = emptyList(),
+    cloudRepoSpeedState: CloudRepoSpeedUiState = CloudRepoSpeedUiState(),
+    onSelectAutoTransport: (String) -> Unit = {},
+    onStartCloudRepoSpeedTest: (countryFilter: String, transportFilter: String) -> Unit = { _, _ -> },
+    onStopCloudRepoSpeedTest: () -> Unit = {},
+    onConnectCloudRepoSpeedRow: (CloudRepoSpeedRow) -> Unit = {}
 ) {
     val p = LocalAlanPalette.current
     var showAutoLocationSheet by remember { mutableStateOf(false) }
@@ -612,13 +618,27 @@ fun HomeTabScreen(
         SmartRepoLocationPickerSheet(
             locations = availableRepoLocations,
             selectedCode = preferredAutoCode,
+            selectedTransport = settings.preferredAutoTransport,
             report = repoScanReport,
             isConnected = telemetry.isConnected,
+            speedRows = cloudRepoSpeedRows,
+            speedState = cloudRepoSpeedState,
             onDismiss = { showAutoLocationSheet = false },
             onRefreshCatalog = onRefreshAutoRepoCatalog,
             onSelectLocation = { code ->
                 showAutoLocationSheet = false
                 onSelectAutoRepoCountry(code, telemetry.isConnected)
+            },
+            onSelectTransport = { tr ->
+                onSelectAutoTransport(tr)
+            },
+            onStartSpeedTest = { cCode, tr ->
+                onStartCloudRepoSpeedTest(cCode, tr)
+            },
+            onStopSpeedTest = onStopCloudRepoSpeedTest,
+            onConnectSpeedRow = { row ->
+                showAutoLocationSheet = false
+                onConnectCloudRepoSpeedRow(row)
             },
             onSwitchToManualList = {
                 showAutoLocationSheet = false
@@ -669,15 +689,39 @@ fun HomeTabScreen(
 private fun SmartRepoLocationPickerSheet(
     locations: List<RepoLocationOption>,
     selectedCode: String,
+    selectedTransport: String = "ALL",
     report: RepoScanReportSummary,
     isConnected: Boolean,
+    speedRows: List<CloudRepoSpeedRow> = emptyList(),
+    speedState: CloudRepoSpeedUiState = CloudRepoSpeedUiState(),
     onDismiss: () -> Unit,
     onRefreshCatalog: () -> Unit,
     onSelectLocation: (String) -> Unit,
+    onSelectTransport: (String) -> Unit = {},
+    onStartSpeedTest: (countryFilter: String, transportFilter: String) -> Unit = { _, _ -> },
+    onStopSpeedTest: () -> Unit = {},
+    onConnectSpeedRow: (CloudRepoSpeedRow) -> Unit = {},
     onSwitchToManualList: () -> Unit
 ) {
     val p = LocalAlanPalette.current
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    var sheetTab by rememberSaveable { mutableStateOf("LOCATIONS") }
+    var activeTransport by remember(selectedTransport) { mutableStateOf(selectedTransport.ifBlank { "ALL" }) }
+
+    val transportItems = remember {
+        listOf(
+            Triple("ALL", "همه ترنسپورت‌ها و پروتکل‌ها", "پیشنهادی • تمام سرورهای سالم مخزن"),
+            Triple("XHTTP", "XHTTP (Xray v26)", "بهترین گزینه پشت CDN و کلادفلر"),
+            Triple("WS", "WebSocket (WS)", "سازگاری بالا با IP تمیز و کلادفلر"),
+            Triple("GRPC", "gRPC (HTTP/2)", "مالتی‌پلکس پایدار با تاخیر پایین"),
+            Triple("REALITY", "XTLS Reality", "عبور مستقیم بدون نیاز به CDN"),
+            Triple("TLS", "TLS استاندارد", "رمزنگاری کامل لایه انتقال"),
+            Triple("TCP", "TCP / Raw", "اتصال مستقیم سبک و کم‌سربار"),
+            Triple("VLESS", "پروتکل VLESS", "سبک‌ترین پروتکل نسل جدید Xray"),
+            Triple("VMESS", "پروتکل VMess", "پروتکل کلاسیک رمزنگاری‌شده"),
+            Triple("TROJAN", "پروتکل Trojan", "شبیه‌سازی کامل ترافیک HTTPS")
+        )
+    }
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -688,10 +732,10 @@ private fun SmartRepoLocationPickerSheet(
     ) {
         CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
             Column(
-                verticalArrangement = Arrangement.spacedBy(12.dp),
+                verticalArrangement = Arrangement.spacedBy(11.dp),
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 18.dp, vertical = 8.dp)
+                    .padding(horizontal = 16.dp, vertical = 6.dp)
                     .padding(bottom = 16.dp)
             ) {
                 Row(
@@ -700,98 +744,352 @@ private fun SmartRepoLocationPickerSheet(
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Text(
-                        text = "انتخاب لوکیشن مخزن هوشمند",
+                        text = "مرکز لوکیشن، ترنسپورت و تست سرعت مخزن",
                         color = p.textPrimary,
                         fontWeight = FontWeight.ExtraBold,
-                        fontSize = 14.5.sp
+                        fontSize = 13.5.sp
                     )
                     AlanNeuIconButton(
                         icon = Icons.Outlined.Close,
                         tint = p.textSecondary,
-                        size = 34.dp,
+                        size = 32.dp,
                         onClick = onDismiss
                     )
                 }
 
+                // 3-Tab Switcher: Locations | Protocols & Transports | GitHub Speed Test
                 Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween,
+                    horizontalArrangement = Arrangement.spacedBy(5.dp),
                     modifier = Modifier
                         .fillMaxWidth()
-                        .alanNeuInset(cornerRadius = 15.dp, accented = true)
-                        .padding(horizontal = 13.dp, vertical = 11.dp)
+                        .alanNeuInset(cornerRadius = 14.dp)
+                        .padding(4.dp)
                 ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = "سرورهای تاییدشده: ${report.totalVerified} از ${report.totalScanned}",
-                            color = p.textPrimary,
-                            fontWeight = FontWeight.ExtraBold,
-                            fontSize = 11.5.sp
-                        )
-                        Text(
-                            text = "بروزرسانی: ${report.updatedAtLabel} • ${report.activeLocationsCount} کشور فعال",
-                            color = p.textMuted,
-                            fontSize = 10.sp
-                        )
-                    }
-                    Box(
-                        contentAlignment = Alignment.Center,
-                        modifier = Modifier
-                            .height(34.dp)
-                            .alanGlassCard(cornerRadius = 10.dp)
-                            .clickable { onRefreshCatalog() }
-                            .padding(horizontal = 11.dp)
-                    ) {
-                        Text("بروزرسانی", color = p.accentGold, fontWeight = FontWeight.ExtraBold, fontSize = 11.sp)
+                    listOf(
+                        "LOCATIONS" to "موقعیت‌ها",
+                        "TRANSPORTS" to "پروتکل / ترنسپورت",
+                        "SPEEDTEST" to "تست سرعت مخزن"
+                    ).forEach { (k, label) ->
+                        val isSel = sheetTab == k
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(34.dp)
+                                .then(
+                                    if (isSel) Modifier.alanLiquidGlass(highlighted = true, cornerRadius = 10.dp)
+                                    else Modifier.clip(RoundedCornerShape(10.dp))
+                                )
+                                .clickable { sheetTab = k }
+                        ) {
+                            Text(
+                                text = label,
+                                color = if (isSel) (if (k == "SPEEDTEST") p.emerald else p.accentGold) else p.textSecondary,
+                                fontWeight = if (isSel) FontWeight.ExtraBold else FontWeight.SemiBold,
+                                fontSize = 10.5.sp,
+                                maxLines = 1
+                            )
+                        }
                     }
                 }
 
-                Column(
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .heightIn(max = 310.dp)
-                        .verticalScroll(rememberScrollState())
-                ) {
-                    locations.forEach { loc ->
-                        val isSelected = loc.countryCode.equals(selectedCode, ignoreCase = true) ||
-                            (selectedCode.isBlank() && loc.countryCode == "AUTO")
+                when (sheetTab) {
+                    "LOCATIONS" -> {
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.SpaceBetween,
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .then(
-                                    if (isSelected) {
-                                        Modifier.alanNeuInset(cornerRadius = 14.dp, accented = true)
-                                    } else {
-                                        Modifier.alanGlassCard(cornerRadius = 14.dp)
-                                    }
-                                )
-                                .clickable { onSelectLocation(loc.countryCode) }
-                                .padding(horizontal = 13.dp, vertical = 11.dp)
+                                .alanNeuInset(cornerRadius = 15.dp, accented = true)
+                                .padding(horizontal = 12.dp, vertical = 10.dp)
                         ) {
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(
-                                    text = loc.countryNameFa,
-                                    color = if (isSelected) p.accentGold else p.textPrimary,
+                                    text = "سرورهای تاییدشده: ${report.totalVerified} از ${report.totalScanned}",
+                                    color = p.textPrimary,
                                     fontWeight = FontWeight.ExtraBold,
-                                    fontSize = 12.5.sp
+                                    fontSize = 11.5.sp
                                 )
                                 Text(
-                                    text = "${loc.serverCount} سرور آماده",
+                                    text = "بروزرسانی: ${report.updatedAtLabel} • ${report.activeLocationsCount} کشور فعال",
                                     color = p.textMuted,
-                                    fontSize = 10.sp
+                                    fontSize = 9.8.sp
                                 )
                             }
-                            if (loc.avgPingMs > 0) {
-                                LtrContent {
+                            Box(
+                                contentAlignment = Alignment.Center,
+                                modifier = Modifier
+                                    .height(32.dp)
+                                    .alanGlassCard(cornerRadius = 10.dp)
+                                    .alanSpringClickable { onRefreshCatalog() }
+                                    .padding(horizontal = 10.dp)
+                            ) {
+                                Text("بروزرسانی", color = p.accentGold, fontWeight = FontWeight.ExtraBold, fontSize = 10.8.sp)
+                            }
+                        }
+
+                        Column(
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(max = 300.dp)
+                                .verticalScroll(rememberScrollState())
+                        ) {
+                            locations.forEach { loc ->
+                                val isSelected = loc.countryCode.equals(selectedCode, ignoreCase = true) ||
+                                    (selectedCode.isBlank() && loc.countryCode == "AUTO")
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .then(
+                                            if (isSelected) Modifier.alanNeuInset(cornerRadius = 14.dp, accented = true)
+                                            else Modifier.alanGlassCard(cornerRadius = 14.dp)
+                                        )
+                                        .clickable { onSelectLocation(loc.countryCode) }
+                                        .padding(horizontal = 13.dp, vertical = 10.dp)
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = loc.countryNameFa,
+                                            color = if (isSelected) p.accentGold else p.textPrimary,
+                                            fontWeight = FontWeight.ExtraBold,
+                                            fontSize = 12.2.sp
+                                        )
+                                        Text(
+                                            text = "${loc.serverCount} سرور آماده",
+                                            color = p.textMuted,
+                                            fontSize = 9.8.sp
+                                        )
+                                    }
+                                    if (loc.avgPingMs > 0) {
+                                        LtrContent {
+                                            Text(
+                                                text = "~${loc.avgPingMs} ms",
+                                                color = p.emerald,
+                                                fontWeight = FontWeight.ExtraBold,
+                                                fontSize = 11.sp
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    "TRANSPORTS" -> {
+                        Column(
+                            verticalArrangement = Arrangement.spacedBy(7.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(max = 310.dp)
+                                .verticalScroll(rememberScrollState())
+                        ) {
+                            transportItems.forEach { (key, title, desc) ->
+                                val sel = activeTransport.equals(key, ignoreCase = true)
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .then(
+                                            if (sel) Modifier.alanNeuInset(cornerRadius = 13.dp, accented = true)
+                                            else Modifier.alanGlassCard(cornerRadius = 13.dp)
+                                        )
+                                        .clickable {
+                                            activeTransport = key
+                                            onSelectTransport(key)
+                                        }
+                                        .padding(horizontal = 12.dp, vertical = 9.dp)
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = title,
+                                            color = if (sel) p.accentGold else p.textPrimary,
+                                            fontWeight = FontWeight.ExtraBold,
+                                            fontSize = 12.sp
+                                        )
+                                        Text(
+                                            text = desc,
+                                            color = p.textMuted,
+                                            fontSize = 9.6.sp
+                                        )
+                                    }
+                                    if (sel) {
+                                        Icon(Icons.Outlined.Check, null, tint = p.emerald, modifier = Modifier.size(17.dp))
+                                    }
+                                }
+                            }
+                        }
+
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(40.dp)
+                                .alanInteractiveLiquidGlass(highlighted = true, cornerRadius = 12.dp, accentBorderColor = p.emerald) {
+                                    sheetTab = "SPEEDTEST"
+                                    onStartSpeedTest(selectedCode.ifBlank { "AUTO" }, activeTransport)
+                                }
+                        ) {
+                            Text(
+                                text = "تست سرعت سرورهای مخزن با فیلتر ($activeTransport)",
+                                color = p.emerald,
+                                fontWeight = FontWeight.ExtraBold,
+                                fontSize = 11.5.sp
+                            )
+                        }
+                    }
+
+                    else -> {
+                        // Tab 3: Real GitHub Cloud Repo Speed Test (Ping + Download + Upload)
+                        Column(
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .alanNeuInset(cornerRadius = 14.dp, accented = speedState.isRunning)
+                                .padding(11.dp)
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
                                     Text(
-                                        text = "~${loc.avgPingMs} ms",
-                                        color = p.emerald,
+                                        text = "فیلتر فعال: ${selectedCode.ifBlank { "AUTO" }}  •  $activeTransport",
+                                        color = p.accentGold,
+                                        fontWeight = FontWeight.ExtraBold,
+                                        fontSize = 11.2.sp
+                                    )
+                                    Text(
+                                        text = speedState.summary,
+                                        color = p.textSecondary,
+                                        fontSize = 9.8.sp,
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                                Spacer(Modifier.width(8.dp))
+                                Box(
+                                    contentAlignment = Alignment.Center,
+                                    modifier = Modifier
+                                        .height(36.dp)
+                                        .then(
+                                            if (speedState.isRunning) Modifier
+                                                .alanNeuInset(cornerRadius = 10.dp, accented = true)
+                                                .alanSpringClickable { onStopSpeedTest() }
+                                            else Modifier.alanInteractiveLiquidGlass(highlighted = true, cornerRadius = 10.dp, accentBorderColor = p.emerald) {
+                                                onStartSpeedTest(selectedCode.ifBlank { "AUTO" }, activeTransport)
+                                            }
+                                        )
+                                        .padding(horizontal = 12.dp)
+                                ) {
+                                    Text(
+                                        text = if (speedState.isRunning) "توقف" else "شروع تست سرعت",
+                                        color = if (speedState.isRunning) p.danger else p.emerald,
                                         fontWeight = FontWeight.ExtraBold,
                                         fontSize = 11.sp
                                     )
+                                }
+                            }
+
+                            if (speedState.isRunning) {
+                                Box(modifier = Modifier.fillMaxWidth().height(4.dp).clip(RoundedCornerShape(2.dp)).background(p.subtleBg)) {
+                                    Box(
+                                        modifier = Modifier
+                                            .fillMaxWidth((speedState.percent.coerceIn(5, 100)) / 100f)
+                                            .height(4.dp)
+                                            .clip(RoundedCornerShape(2.dp))
+                                            .background(p.emerald)
+                                    )
+                                }
+                            }
+                        }
+
+                        Column(
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(max = 270.dp)
+                                .verticalScroll(rememberScrollState())
+                        ) {
+                            if (speedRows.isEmpty() && !speedState.isRunning) {
+                                Box(
+                                    contentAlignment = Alignment.Center,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(vertical = 22.dp)
+                                ) {
+                                    Text(
+                                        text = "روی «شروع تست سرعت» بزنید تا پینگ، دانلود و آپلود واقعی مخزن سنجیده شود.",
+                                        color = p.textMuted,
+                                        fontSize = 10.8.sp
+                                    )
+                                }
+                            }
+                            speedRows.forEachIndexed { idx, row ->
+                                Column(
+                                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .then(
+                                            if (idx == 0) Modifier.alanLiquidGlass(highlighted = true, cornerRadius = 14.dp, accentBorderColor = p.emerald)
+                                            else Modifier.alanGlassCard(cornerRadius = 14.dp)
+                                        )
+                                        .padding(10.dp)
+                                ) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        modifier = Modifier.fillMaxWidth()
+                                    ) {
+                                        LtrContent {
+                                            Text(
+                                                text = "#${idx + 1}  ${row.name}",
+                                                color = if (idx == 0) p.emerald else p.textPrimary,
+                                                fontWeight = FontWeight.ExtraBold,
+                                                fontSize = 11.5.sp,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        }
+                                        LtrContent {
+                                            Text(
+                                                text = "${row.pingMs}ms",
+                                                color = if (row.pingMs <= 450) p.emerald else p.accentGold,
+                                                fontWeight = FontWeight.ExtraBold,
+                                                fontSize = 11.sp
+                                            )
+                                        }
+                                    }
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        modifier = Modifier.fillMaxWidth()
+                                    ) {
+                                        LtrContent {
+                                            Text(
+                                                text = "${row.protocol} • ${row.transport} • ${row.security} • ↓${"%.0f".format(Locale.US, row.downloadKbps)} ↑${"%.0f".format(Locale.US, row.uploadKbps)} KB/s",
+                                                color = p.textSecondary,
+                                                fontSize = 9.6.sp,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        }
+                                        Box(
+                                            contentAlignment = Alignment.Center,
+                                            modifier = Modifier
+                                                .height(28.dp)
+                                                .alanInteractiveLiquidGlass(highlighted = idx == 0, cornerRadius = 9.dp, accentBorderColor = p.emerald) {
+                                                    onConnectSpeedRow(row)
+                                                }
+                                                .padding(horizontal = 10.dp)
+                                        ) {
+                                            Text("اتصال", color = p.emerald, fontWeight = FontWeight.ExtraBold, fontSize = 10.sp)
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -802,15 +1100,15 @@ private fun SmartRepoLocationPickerSheet(
                     contentAlignment = Alignment.Center,
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(42.dp)
-                        .alanGlassCard(cornerRadius = 13.dp)
-                        .clickable { onSwitchToManualList() }
+                        .height(40.dp)
+                        .alanGlassCard(cornerRadius = 12.dp)
+                        .alanSpringClickable { onSwitchToManualList() }
                 ) {
                     Text(
                         text = "انتخاب از کانفیگ‌های شخصی من",
                         color = p.textPrimary,
                         fontWeight = FontWeight.Bold,
-                        fontSize = 12.sp
+                        fontSize = 11.8.sp
                     )
                 }
             }

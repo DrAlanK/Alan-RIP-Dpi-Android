@@ -69,7 +69,9 @@ fun GeneralSettingsScreen(
     onAutoDetectBestMethod: () -> Unit,
     onReplaceSettings: (EngineSettings) -> Unit,
     onPatchSettings: (Map<String, Any>) -> Unit,
-    onOpenSplitTunnelDialog: () -> Unit = {}
+    onOpenSplitTunnelDialog: () -> Unit = {},
+    onExportFullBackup: () -> String = { "" },
+    onImportFullBackup: (String) -> Pair<Boolean, String> = { false to "" }
 ) {
     val p = LocalAlanPalette.current
 
@@ -354,6 +356,124 @@ fun GeneralSettingsScreen(
                     }
             ) {
                 Text("ذخیره تنظیمات شبکه", color = p.onAccent, fontWeight = FontWeight.ExtraBold, fontSize = 13.sp)
+            }
+        }
+
+        SimpleSectionCard("پشتیبان‌گیری و بازیابی کامل (Backup / Restore)") {
+            val backupCtx = LocalContext.current
+            var backupStatus by remember { mutableStateOf("") }
+
+            val exportLauncher = rememberLauncherForActivityResult(
+                ActivityResultContracts.CreateDocument("application/json")
+            ) { uri: Uri? ->
+                if (uri != null) {
+                    try {
+                        val json = onExportFullBackup()
+                        if (json.isBlank()) {
+                            backupStatus = "خطا در تولید داده بکاپ."
+                        } else {
+                            backupCtx.contentResolver.openOutputStream(uri)?.use { out ->
+                                out.write(json.toByteArray(Charsets.UTF_8))
+                            }
+                            backupStatus = "✅ بکاپ کامل (کانفیگ‌ها، تنظیمات و یادگیری اپراتور) ذخیره شد."
+                        }
+                    } catch (t: Throwable) {
+                        backupStatus = "خطا در ذخیره فایل: ${t.javaClass.simpleName}"
+                    }
+                }
+            }
+
+            val importLauncher = rememberLauncherForActivityResult(
+                ActivityResultContracts.OpenDocument()
+            ) { uri: Uri? ->
+                if (uri != null) {
+                    try {
+                        val raw = backupCtx.contentResolver.openInputStream(uri)?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
+                        val (ok, msg) = onImportFullBackup(raw)
+                        backupStatus = if (ok) "✅ $msg" else "⚠️ $msg"
+                    } catch (t: Throwable) {
+                        backupStatus = "خطا در خواندن فایل بکاپ: ${t.javaClass.simpleName}"
+                    }
+                }
+            }
+
+            Text(
+                text = "ذخیره و بازیابی یکپارچه تمام کانفیگ‌ها، سابسکریپشن‌ها، تنظیمات DNS/Xray، قفل متد و حافظه یادگیری اپراتور در یک فایل JSON.",
+                color = p.textSecondary,
+                fontSize = 10.5.sp
+            )
+
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(40.dp)
+                        .alanInteractiveLiquidGlass(highlighted = true, cornerRadius = 11.dp, accentBorderColor = p.emerald) {
+                            exportLauncher.launch("Alan-RIP-Dpi-Backup-v2.3.0.json")
+                        }
+                ) {
+                    Text("ذخیره فایل بکاپ", color = p.emerald, fontWeight = FontWeight.ExtraBold, fontSize = 11.5.sp)
+                }
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(40.dp)
+                        .alanGlassCard(cornerRadius = 11.dp)
+                        .alanSpringClickable {
+                            importLauncher.launch(arrayOf("application/json", "text/*", "*/*"))
+                        }
+                ) {
+                    Text("بازیابی از فایل", color = p.accentGold, fontWeight = FontWeight.ExtraBold, fontSize = 11.5.sp)
+                }
+            }
+
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(35.dp)
+                        .alanNeuInset(cornerRadius = 10.dp)
+                        .alanSpringClickable {
+                            val json = onExportFullBackup()
+                            if (json.isNotBlank()) {
+                                copyPlainTextToClipboard(backupCtx, "AlanBackup", json)
+                                backupStatus = "📋 بکاپ کامل در کلیپ‌بورد کپی شد."
+                            }
+                        }
+                ) {
+                    Text("کپی بکاپ در کلیپ‌بورد", color = p.textSecondary, fontWeight = FontWeight.Bold, fontSize = 10.2.sp)
+                }
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(35.dp)
+                        .alanNeuInset(cornerRadius = 10.dp)
+                        .alanSpringClickable {
+                            val cm = backupCtx.getSystemService(android.content.Context.CLIPBOARD_SERVICE) as? android.content.ClipboardManager
+                            val clipTxt = cm?.primaryClip?.getItemAt(0)?.coerceToText(backupCtx)?.toString().orEmpty()
+                            if (clipTxt.isBlank()) {
+                                backupStatus = "کلیپ‌بورد خالی است."
+                            } else {
+                                val (ok, msg) = onImportFullBackup(clipTxt)
+                                backupStatus = if (ok) "✅ $msg" else "⚠️ $msg"
+                            }
+                        }
+                ) {
+                    Text("بازیابی از کلیپ‌بورد", color = p.textSecondary, fontWeight = FontWeight.Bold, fontSize = 10.2.sp)
+                }
+            }
+
+            if (backupStatus.isNotBlank()) {
+                Text(
+                    text = backupStatus,
+                    color = if (backupStatus.startsWith("✅") || backupStatus.startsWith("📋")) p.emerald else p.accentGold,
+                    fontWeight = FontWeight.SemiBold,
+                    fontSize = 10.8.sp
+                )
             }
         }
     }

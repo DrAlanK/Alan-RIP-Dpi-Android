@@ -270,6 +270,51 @@ object AlanCarrierMemory {
         )
     }
 
+    fun exportJsonArray(): JSONArray {
+        val arr = JSONArray()
+        synchronized(lock) {
+            statsMap.values.sortedByDescending { it.lastSuccessMs }.take(120).forEach { st ->
+                arr.put(
+                    JSONObject().apply {
+                        put("c", st.carrierKey)
+                        put("v", st.vectorId)
+                        put("ip", st.cleanIp)
+                        put("s", st.successes)
+                        put("f", st.failures)
+                        put("ms", st.avgLatencyMs)
+                        put("t", st.lastSuccessMs)
+                    }
+                )
+            }
+        }
+        return arr
+    }
+
+    fun importJsonArray(context: Context, arr: JSONArray): Int {
+        init(context)
+        var imported = 0
+        synchronized(lock) {
+            for (i in 0 until arr.length()) {
+                val o = arr.optJSONObject(i) ?: continue
+                val c = o.optString("c", "")
+                val v = o.optString("v", "")
+                if (c.isBlank() || v.isBlank()) continue
+                statsMap["$c|$v"] = CarrierVectorStat(
+                    carrierKey = c,
+                    vectorId = v,
+                    cleanIp = o.optString("ip", ""),
+                    successes = o.optInt("s", 0),
+                    failures = o.optInt("f", 0),
+                    avgLatencyMs = o.optInt("ms", 0),
+                    lastSuccessMs = o.optLong("t", 0L)
+                )
+                imported++
+            }
+            if (imported > 0) saveToDiskLocked()
+        }
+        return imported
+    }
+
     private fun loadFromDiskLocked(file: File) {
         if (!file.exists()) return
         try {
