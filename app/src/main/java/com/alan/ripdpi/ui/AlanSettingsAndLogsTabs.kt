@@ -82,13 +82,8 @@ fun GeneralSettingsScreen(
     var savedMsg by remember { mutableStateOf("") }
 
     val methodOptions = remember(vectors) {
-        vectors.map { spec ->
-            SelectOptionItem(
-                value = spec.id,
-                label = spec.id,
-                subtitle = spec.name.substringAfter("—").trim()
-            )
-        }
+        listOf(SelectOptionItem("AUTO", "خودکار (هوشمند + یادگیری اپراتور)")) +
+            vectors.map { SelectOptionItem(it.id, it.name) }
     }
 
     val modeOptions = remember {
@@ -160,13 +155,51 @@ fun GeneralSettingsScreen(
             }
         }
 
-        SimpleSectionCard("متد عبور از فیلتر") {
+        SimpleSectionCard("متد عبور از فیلتر و قفل متد") {
+            val isLockedNow = (settings.methodLocked || settings.engineMode.equals("manual_lock", true) || settings.engineMode.equals("manual", true)) &&
+                settings.manualVectorId.isNotBlank() &&
+                !settings.manualVectorId.equals("AUTO", ignoreCase = true)
+
             AlanCustomSelectBox(
-                label = "انتخاب متد دستی",
-                selectedValue = settings.manualVectorId,
+                label = "انتخاب و قفل متد دستی",
+                selectedValue = if (isLockedNow) settings.manualVectorId else "AUTO",
                 options = methodOptions,
                 onSelect = { onPatchSettings(mapOf("manualVectorId" to it)) }
             )
+
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .alanNeuInset(cornerRadius = 12.dp, accented = isLockedNow)
+                    .padding(horizontal = 11.dp, vertical = 8.dp)
+            ) {
+                Text(
+                    text = if (isLockedNow) {
+                        "🔒 متد روی ${settings.manualVectorId} قفل است (تغییر خودکار غیرفعال)"
+                    } else {
+                        "🔓 حالت خودکار (استخر گرم + Racing + یادگیری اپراتور)"
+                    },
+                    color = if (isLockedNow) p.accentGold else p.emerald,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 10.5.sp,
+                    modifier = Modifier.weight(1f)
+                )
+                if (isLockedNow) {
+                    Spacer(Modifier.width(6.dp))
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier
+                            .alanInteractiveLiquidGlass(highlighted = true, cornerRadius = 9.dp) {
+                                onPatchSettings(mapOf("manualVectorId" to "AUTO", "methodLocked" to false, "engineMode" to "auto_hybrid"))
+                            }
+                            .padding(horizontal = 9.dp, vertical = 4.dp)
+                    ) {
+                        Text("باز کردن قفل", color = p.emerald, fontWeight = FontWeight.ExtraBold, fontSize = 10.sp)
+                    }
+                }
+            }
 
             Box(
                 contentAlignment = Alignment.Center,

@@ -165,7 +165,8 @@ data class EngineSettings(
     val customProxyDomains: String = "",
     val customBlockedDomains: String = "",
     val deepLogEnabled: Boolean = false,
-    val memoryAuditIntervalMin: Int = 20
+    val memoryAuditIntervalMin: Int = 20,
+    val methodLocked: Boolean = false
 )
 
 data class VectorSpec(
@@ -212,7 +213,9 @@ data class CleanIpHit(
     val port: Int = 443,
     val latencyMs: Int = 0,
     val subnet: String = "",
-    val colo: String = "CF"
+    val colo: String = "CF",
+    val jitterMs: Int = 0,
+    val platform: String = "CF"
 )
 
 data class CleanIpScanState(
@@ -221,7 +224,10 @@ data class CleanIpScanState(
     val port: Int = 443,
     val percent: Int = 0,
     val summary: String = "آماده اسکن IP تمیز کلادفلر",
-    val loadedSubnetsCount: Int = 22
+    val loadedSubnetsCount: Int = 22,
+    val platform: String = "cloudflare",
+    val portsCsv: String = "443",
+    val customSni: String = ""
 )
 
 data class RepoLocationOption(
@@ -357,6 +363,18 @@ interface AlanEngineController {
         useCleanIp: Boolean = false,
         selectedVectorIds: List<String> = emptyList()
     ) {}
+
+    fun startUniversalIpScan(
+        platform: String,
+        sourceMode: String,
+        customTargets: String,
+        portsCsv: String,
+        customSni: String,
+        maxResults: Int = 25
+    ) {
+        val firstPort = portsCsv.split(",", " ", ";").mapNotNull { it.trim().toIntOrNull() }.firstOrNull() ?: 443
+        startCleanIpScan(sourceMode, customTargets, firstPort, maxResults)
+    }
 
     fun startCleanIpScan(
         sourceMode: String = "github",

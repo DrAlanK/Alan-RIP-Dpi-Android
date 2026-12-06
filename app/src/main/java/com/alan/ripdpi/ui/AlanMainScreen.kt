@@ -529,6 +529,9 @@ fun AlanMainScreen(
                                 onStartScan = { srcMode, customRanges, port, maxHits ->
                                     controller.startCleanIpScan(srcMode, customRanges, port, maxHits)
                                 },
+                                onStartUniversalScan = { plat, srcMode, customTargets, portsCsv, customSni, maxHits ->
+                                    controller.startUniversalIpScan(plat, srcMode, customTargets, portsCsv, customSni, maxHits)
+                                },
                                 onStopScan = { controller.stopCleanIpScan() },
                                 onRefreshGithubSubnets = { controller.refreshSubnetsFromGithub() },
                                 onUpdateSubnetsUrl = { url ->

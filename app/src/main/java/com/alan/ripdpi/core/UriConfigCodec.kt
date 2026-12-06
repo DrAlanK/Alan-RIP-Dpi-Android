@@ -785,9 +785,27 @@ object UriConfigCodec {
         }
     }
 
-    fun buildVectorPlan(profile: ProfileItem, settings: EngineSettings, carrierLearnedVectors: List<String> = emptyList()): List<BypassVector> {
-        val baseVectors = VectorCatalog.filterVectorsByMode(settings.engineMode).filter { it.family != "DIRECT" }
+    fun buildVectorPlan(
+        profile: ProfileItem,
+        settings: EngineSettings,
+        carrierLearnedVectors: List<String> = emptyList()
+    ): List<BypassVector> {
         val directVec = VectorCatalog.findVector("VEC-00")
+
+        // STRICT LOCK 1: Profile explicitly pinned to a specific vector (manual config edit OR Method Lab lock)
+        if (profile.preferredVectorId.isNotBlank() && !profile.preferredVectorId.equals("AUTO", ignoreCase = true)) {
+            return listOf(VectorCatalog.findVector(profile.preferredVectorId))
+        }
+
+        // STRICT LOCK 2: Global Settings explicitly locked to a specific vector
+        val globalLocked = settings.methodLocked ||
+            settings.engineMode.equals("manual", ignoreCase = true) ||
+            settings.engineMode.equals("manual_lock", ignoreCase = true)
+        if (globalLocked && settings.manualVectorId.isNotBlank() && !settings.manualVectorId.equals("AUTO", ignoreCase = true)) {
+            return listOf(VectorCatalog.findVector(settings.manualVectorId))
+        }
+
+        val baseVectors = VectorCatalog.filterVectorsByMode(settings.engineMode).filter { it.family != "DIRECT" }
         val uriLow = profile.uri.lowercase(java.util.Locale.US)
         val protoUp = profile.protocol.uppercase(java.util.Locale.US)
         val hostLow = profile.originalHost.ifBlank { profile.host }.lowercase(java.util.Locale.US).trim()
@@ -822,12 +840,6 @@ object UriConfigCodec {
             val cv = VectorCatalog.findVector(profile.cachedVectorId)
             ordered.remove(cv)
             ordered.add(0, cv)
-        }
-        // 3. Explicit user-pinned vector always goes first
-        if (profile.preferredVectorId.isNotBlank() && !profile.preferredVectorId.equals("AUTO", true)) {
-            val pv = VectorCatalog.findVector(profile.preferredVectorId)
-            ordered.remove(pv)
-            ordered.add(0, pv)
         }
         return ordered + directVec
     }

@@ -69,6 +69,88 @@ class CleanIpScannerEngine(context: Context) {
         )
 
         // Updated 23 ACTIVE_EDGE_SUBNETS (/24) from clean_ip_3.py
+        
+        val RAILWAY_FASTLY_SUBNETS: List<String> = listOf(
+            "66.33.22.0/24",
+            "151.101.0.0/20",
+            "151.101.64.0/20",
+            "151.101.128.0/20",
+            "151.101.192.0/20",
+            "199.232.0.0/20",
+            "199.232.64.0/20",
+            "146.75.0.0/19",
+            "146.75.32.0/19"
+        )
+
+        val GCORE_SUBNETS: List<String> = listOf(
+            "92.223.64.0/20",
+            "92.223.96.0/20",
+            "92.223.112.0/20",
+            "5.188.184.0/22",
+            "199.247.0.0/20",
+            "95.85.0.0/20"
+        )
+
+        val CLOUDFRONT_SUBNETS: List<String> = listOf(
+            "13.32.0.0/20",
+            "13.35.0.0/20",
+            "13.224.0.0/20",
+            "18.64.0.0/20",
+            "18.160.0.0/20",
+            "52.84.0.0/20",
+            "54.192.0.0/20",
+            "99.84.0.0/20",
+            "108.138.0.0/20",
+            "143.204.0.0/20"
+        )
+
+        val ARVAN_SUBNETS: List<String> = listOf(
+            "185.143.232.0/22",
+            "92.114.16.80/28",
+            "2.146.0.0/28",
+            "46.102.128.0/28",
+            "185.228.238.0/28",
+            "94.182.182.0/28",
+            "185.17.115.0/28",
+            "5.213.255.0/28"
+        )
+
+        fun defaultSubnetsForPlatform(platform: String): List<String> = when (platform.trim().lowercase(Locale.US)) {
+            "railway", "fastly" -> RAILWAY_FASTLY_SUBNETS
+            "gcore" -> GCORE_SUBNETS
+            "cloudfront", "aws" -> CLOUDFRONT_SUBNETS
+            "arvan" -> ARVAN_SUBNETS
+            "all" -> (DEFAULT_CF_SUBNETS.take(12) + RAILWAY_FASTLY_SUBNETS.take(5) + GCORE_SUBNETS.take(3) + CLOUDFRONT_SUBNETS.take(4)).distinct()
+            else -> DEFAULT_CF_SUBNETS
+        }
+
+        fun defaultSniForPlatform(platform: String): String = when (platform.trim().lowercase(Locale.US)) {
+            "railway", "fastly" -> "railway.app"
+            "gcore" -> "gcore.com"
+            "cloudfront", "aws" -> "aws.amazon.com"
+            "arvan" -> "arvancloud.ir"
+            else -> "speed.cloudflare.com"
+        }
+
+        fun shortBadgeForPlatform(platform: String): String = when (platform.trim().lowercase(Locale.US)) {
+            "railway", "fastly" -> "RW/FST"
+            "gcore" -> "GCORE"
+            "cloudfront", "aws" -> "AWS-CF"
+            "arvan" -> "ARVAN"
+            "custom" -> "EDGE"
+            "all" -> "MULTI"
+            else -> "CF"
+        }
+
+        fun parsePortList(portsCsv: String): List<Int> {
+            val out = LinkedHashSet<Int>()
+            portsCsv.split(",", ";", " ", "\n", "\t").forEach { tok ->
+                val v = tok.trim().toIntOrNull()
+                if (v != null && v in 1..65535) out.add(v)
+            }
+            return if (out.isEmpty()) listOf(443) else out.toList().take(12)
+        }
+
         val DEFAULT_CF_SUBNETS: List<String> = listOf(
             "172.64.148.0/24",
             "172.64.150.0/24",
@@ -855,7 +937,7 @@ class CleanIpScannerEngine(context: Context) {
         val cleanIp = hit.ip.trim()
         if (cleanIp.isBlank()) return null
         val origHost = base.originalHost.ifBlank { base.host }.trim()
-        val targetPort = if (base.port in CF_COMPATIBLE_PORTS) base.port else hit.port.takeIf { it > 0 } ?: 443
+        val targetPort = hit.port.takeIf { it in 1..65535 } ?: base.port.takeIf { it in 1..65535 } ?: 443
         val suffix = if (cloneIndex > 0) " • CF#$cloneIndex (${hit.latencyMs}ms)" else " • CF (${hit.latencyMs}ms)"
         val cleanBaseName = base.name.replace(Regex("""\s*•\s*CF(?:#\d+)?\s*\([^)]*\)"""), "").trim()
         val newName = "$cleanBaseName$suffix"
@@ -944,6 +1026,342 @@ class CleanIpScannerEngine(context: Context) {
             )
         } catch (_: Throwable) {
             null
+        }
+    }
+
+
+    data class ParsedUniversalTargets(
+        val explicitEndpoints: List<Pair<String, Int?>>,
+        val cidrs: List<String>,
+        val inferredSni: String = ""
+    )
+
+    /**
+     * Parses ANY user input (inline text or imported .txt/.csv file):
+     * - Single IPv4 ("1.2.3.4")
+     * - IP:Port ("66.33.22.11:443")
+     * - CIDR ("151.101.0.0/20")
+     * - Dash Range ("104.16.0.1-104.16.0.50")
+     * - Hostname/Domain ("myapp.up.railway.app" -> resolves via unpoisoned DNS/DoH & infers SNI)
+     */
+    fun parseUniversalTargets(raw: String): ParsedUniversalTargets {
+        val explicit = ArrayList<Pair<String, Int?>>()
+        val seenExplicit = HashSet<String>()
+        val cidrs = LinkedHashSet<String>()
+        var inferredSni = ""
+
+        val ip4Regex = Regex("""^(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})$""")
+        val ipPortRegex = Regex("""^(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}):(\d{1,5})$""")
+        val cidrRegex = Regex("""^(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})/(\d{1,2})$""")
+        val rangeRegex = Regex("""^(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})\s*-\s*(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})$""")
+
+        raw.lineSequence().forEach { rawLine ->
+            val noComment = rawLine.substringBefore("#").substringBefore("//").trim()
+            if (noComment.isEmpty()) return@forEach
+            val tokens = if (rangeRegex.matches(noComment)) listOf(noComment) else noComment.split(",", ";", "\t", " ")
+            for (tRaw in tokens) {
+                val t = tRaw.trim()
+                    .removePrefix("https://")
+                    .removePrefix("http://")
+                    .substringBefore("/")
+                    .trim()
+                if (t.isEmpty()) continue
+
+                // Re-check raw token for CIDR (preserve /prefix!)
+                val tokWithSlash = tRaw.trim().removePrefix("https://").removePrefix("http://").trim()
+                val mCidr = cidrRegex.matchEntire(tokWithSlash)
+                if (mCidr != null) {
+                    val pref = mCidr.groupValues[2].toIntOrNull() ?: continue
+                    if (pref in 8..32) cidrs.add(tokWithSlash)
+                    continue
+                }
+
+                val mRange = rangeRegex.matchEntire(tRaw.trim())
+                if (mRange != null) {
+                    val sLong = ipv4ToLong(mRange.groupValues[1])
+                    val eLong = ipv4ToLong(mRange.groupValues[2])
+                    if (sLong != null && eLong != null && eLong >= sLong) {
+                        val span = (eLong - sLong + 1L)
+                        val step = if (span > 180L) (span / 120L).coerceAtLeast(1L) else 1L
+                        var cur = sLong
+                        var added = 0
+                        while (cur <= eLong && added < 180) {
+                            val ip = longToIpv4(cur)
+                            if (!isPoisonedIranIp(ip) && seenExplicit.add("$ip:0")) {
+                                explicit.add(ip to null)
+                                added++
+                            }
+                            cur += step
+                        }
+                    }
+                    continue
+                }
+
+                val mIpPort = ipPortRegex.matchEntire(t)
+                if (mIpPort != null) {
+                    val ip = mIpPort.groupValues[1]
+                    val prt = mIpPort.groupValues[2].toIntOrNull()
+                    if (!isPoisonedIranIp(ip) && prt != null && prt in 1..65535 && seenExplicit.add("$ip:$prt")) {
+                        explicit.add(ip to prt)
+                    }
+                    continue
+                }
+
+                if (ip4Regex.matches(t)) {
+                    if (!isPoisonedIranIp(t) && seenExplicit.add("$t:0")) {
+                        explicit.add(t to null)
+                    }
+                    continue
+                }
+
+                // Domain name (e.g. Railway/Fastly/CloudFront custom domain)
+                val hostPart = t.substringBefore(":")
+                val portPart = t.substringAfter(":", "").toIntOrNull()?.takeIf { it in 1..65535 }
+                if (hostPart.contains(".") && hostPart.all { it.isLetterOrDigit() || it == '.' || it == '-' }) {
+                    if (inferredSni.isBlank()) inferredSni = hostPart
+                    val resolved = resolveUnpoisonedIpv4Blocking(hostPart, 1500)
+                    if (resolved.isNotBlank() && !isPoisonedIranIp(resolved) && seenExplicit.add("$resolved:${portPart ?: 0}")) {
+                        explicit.add(resolved to portPart)
+                    }
+                }
+            }
+        }
+        return ParsedUniversalTargets(explicit, cidrs.toList(), inferredSni)
+    }
+
+    private fun deepUniversalVerify(
+        ip: String,
+        port: Int,
+        platform: String,
+        probeSni: String,
+        timeoutMs: Int = 2200
+    ): EdgeVerifyOutcome? {
+        val platLow = platform.trim().lowercase(Locale.US)
+        if (platLow == "cloudflare") {
+            return deepEdgeVerify(ip, port, probeSni.ifBlank { "speed.cloudflare.com" }, timeoutMs)
+        }
+
+        val isPlainHttp = port in setOf(80, 8080, 8880, 2052, 2082, 2086, 2095)
+        val sniHost = probeSni.ifBlank { defaultSniForPlatform(platLow) }
+        val crlf = "\r\n"
+        val headReq = (
+            "HEAD / HTTP/1.1" + crlf +
+                "Host: " + sniHost + crlf +
+                "User-Agent: Mozilla/5.0" + crlf +
+                "Connection: close" + crlf + crlf
+            ).toByteArray(Charsets.US_ASCII)
+
+        val samples = ArrayList<Int>(2)
+        var tag = shortBadgeForPlatform(platLow)
+
+        for (attempt in 0 until 2) {
+            val rawSock = createProtectedRawSocket()
+            rawSock.soTimeout = timeoutMs
+            try {
+                val t0 = System.nanoTime()
+                rawSock.connect(InetSocketAddress(ip, port), timeoutMs)
+                val rxBytes: ByteArray = if (isPlainHttp) {
+                    val out = rawSock.getOutputStream()
+                    out.write(headReq)
+                    out.flush()
+                    val buf = ByteArray(1024)
+                    val n = rawSock.getInputStream().read(buf)
+                    if (n > 0) buf.copyOf(n) else ByteArray(0)
+                } else {
+                    tlsBioTraceProbe(rawSock, sniHost, port, headReq)
+                }
+
+                val elapsed = ((System.nanoTime() - t0) / 1_000_000L).toInt().coerceAtLeast(1)
+                if (rxBytes.isEmpty()) {
+                    // For non-HTTP custom ports, reject if even TCP/TLS returned zero bytes
+                    return null
+                }
+                val text = String(rxBytes, Charsets.ISO_8859_1)
+                if (!text.contains("HTTP/", ignoreCase = true) && !text.contains("fl=")) {
+                    return null
+                }
+                val low = text.lowercase(Locale.US)
+                tag = when {
+                    low.contains("cf-ray:") -> {
+                        val ray = Regex("""cf-ray:\s*[^\r\n-]+-([A-Za-z]{3})""", RegexOption.IGNORE_CASE)
+                            .find(text)?.groupValues?.getOrNull(1)?.uppercase(Locale.US)
+                        if (ray != null) "CF-$ray" else "CF"
+                    }
+                    low.contains("railway") -> "RAILWAY"
+                    low.contains("fastly") || low.contains("x-served-by: cache-") -> {
+                        val pop = Regex("""cache-([a-z0-9]+)""", RegexOption.IGNORE_CASE)
+                            .find(text)?.groupValues?.getOrNull(1)?.uppercase(Locale.US)
+                        if (pop != null) "FST-$pop" else "FASTLY"
+                    }
+                    low.contains("cloudfront") -> "AWS-CF"
+                    low.contains("gcore") || low.contains("x-id:") -> "GCORE"
+                    low.contains("arvan") -> "ARVAN"
+                    else -> tag
+                }
+                samples.add(elapsed)
+            } catch (_: Throwable) {
+                return null
+            } finally {
+                try { rawSock.close() } catch (_: Throwable) {}
+            }
+        }
+
+        if (samples.size < 2) return null
+        val avg = (samples[0] + samples[1]) / 2
+        val jitter = abs(samples[1] - samples[0])
+        return EdgeVerifyOutcome(avg + jitter * 2, avg, jitter, tag)
+    }
+
+    /**
+     * Universal Multi-Platform, Multi-Port IP Scanner (Cloudflare, Railway/Fastly, Gcore, CloudFront, Arvan, Custom).
+     */
+    suspend fun scanUniversalIps(
+        platform: String,
+        subnets: List<String>,
+        explicitTargets: List<Pair<String, Int?>> = emptyList(),
+        ports: List<Int> = listOf(443),
+        customSni: String = "",
+        maxResults: Int = 25,
+        totalCandidates: Int = 180,
+        onProgress: (percent: Int, tested: Int, total: Int, hitsCount: Int) -> Unit,
+        onHitUpdate: (List<CleanIpHit>) -> Unit
+    ): List<CleanIpHit> = withContext(Dispatchers.IO) {
+        val portList = ports.filter { it in 1..65535 }.distinct().ifEmpty { listOf(443) }
+        val platLow = platform.trim().lowercase(Locale.US)
+        val probeSni = customSni.trim().ifBlank { defaultSniForPlatform(platLow) }
+
+        // Build (ip, port, sourceLabel) candidate list
+        val candidates = ArrayList<Triple<String, Int, String>>()
+        val seenCand = HashSet<String>()
+
+        for ((ip, fixedPort) in explicitTargets) {
+            val targetPorts = if (fixedPort != null) listOf(fixedPort) else portList
+            for (p in targetPorts) {
+                if (seenCand.add("$ip:$p")) {
+                    candidates.add(Triple(ip, p, "custom"))
+                }
+            }
+        }
+
+        val remainingBudget = (totalCandidates - candidates.size).coerceAtLeast(if (subnets.isNotEmpty() && candidates.isEmpty()) 120 else 0)
+        if (subnets.isNotEmpty() && remainingBudget > 0) {
+            val perPortCount = (remainingBudget / portList.size).coerceIn(20, 220)
+            val sampled = sampleCandidateIps(subnets, perPortCount)
+            for ((ip, cidr) in sampled) {
+                for (p in portList) {
+                    if (seenCand.add("$ip:$p")) {
+                        candidates.add(Triple(ip, p, cidr))
+                    }
+                }
+            }
+        }
+
+        if (candidates.isEmpty()) return@withContext emptyList()
+
+        val tcpSem = Semaphore(20)
+        data class TcpCandidateWin(val tcpMs: Int, val ip: String, val port: Int, val cidr: String)
+        val tcpWinners = Collections.synchronizedList(ArrayList<TcpCandidateWin>())
+        var tcpDone = 0
+        val totalPool = candidates.size
+
+        try {
+            coroutineScope {
+                candidates.map { (ip, port, cidr) ->
+                    async {
+                        if (!isActive) return@async
+                        tcpSem.withPermit {
+                            if (!isActive) return@withPermit
+                            val rtt = fastTcpPingBlocking(ip, port, 950)
+                            synchronized(tcpWinners) {
+                                tcpDone++
+                                if (rtt >= 0) {
+                                    tcpWinners.add(TcpCandidateWin(rtt, ip, port, cidr))
+                                }
+                                val pct = (8 + ((tcpDone * 52) / totalPool)).coerceIn(8, 60)
+                                onProgress(pct, tcpDone, totalPool, tcpWinners.size)
+                            }
+                        }
+                    }
+                }.awaitAll()
+            }
+
+            if (tcpWinners.isEmpty()) return@withContext emptyList()
+
+            val shortlist = synchronized(tcpWinners) {
+                tcpWinners.sortedBy { it.tcpMs }.take(minOf(32, maxResults + 10))
+            }
+
+            val verifySem = Semaphore(8)
+            val verifiedHits = Collections.synchronizedList(ArrayList<Pair<Int, CleanIpHit>>())
+            var vDone = 0
+
+            coroutineScope {
+                shortlist.map { item ->
+                    async {
+                        if (!isActive) return@async
+                        verifySem.withPermit {
+                            if (!isActive) return@withPermit
+                            val v = deepUniversalVerify(item.ip, item.port, platLow, probeSni, 2200)
+                            synchronized(verifiedHits) {
+                                vDone++
+                                if (v != null) {
+                                    val hit = CleanIpHit(
+                                        ip = item.ip,
+                                        port = item.port,
+                                        latencyMs = v.avgRttMs,
+                                        subnet = item.cidr,
+                                        colo = v.colo,
+                                        jitterMs = v.jitterMs,
+                                        platform = shortBadgeForPlatform(platLow)
+                                    )
+                                    verifiedHits.add(v.score to hit)
+                                    val live = verifiedHits.sortedBy { it.first }.map { it.second }.take(maxResults)
+                                    onHitUpdate(live)
+                                }
+                                val pct = (60 + ((vDone * 40) / shortlist.size.coerceAtLeast(1))).coerceIn(60, 100)
+                                onProgress(pct, vDone, shortlist.size, verifiedHits.size)
+                            }
+                        }
+                    }
+                }.awaitAll()
+            }
+
+            val finalResults: List<CleanIpHit> = synchronized(verifiedHits) {
+                if (verifiedHits.isNotEmpty()) {
+                    verifiedHits.sortedBy { it.first }.map { it.second }.take(maxResults)
+                } else {
+                    // Fallback to TCP-reachable targets (useful for non-HTTP custom ports / raw proxies!)
+                    shortlist.take(maxResults).map { w ->
+                        CleanIpHit(
+                            ip = w.ip,
+                            port = w.port,
+                            latencyMs = w.tcpMs,
+                            subnet = w.cidr,
+                            colo = "TCP",
+                            jitterMs = 0,
+                            platform = shortBadgeForPlatform(platLow)
+                        )
+                    }
+                }
+            }
+            onHitUpdate(finalResults)
+
+            if (finalResults.isNotEmpty() && platLow == "cloudflare") {
+                synchronized(verifiedPool) {
+                    for (h in finalResults) {
+                        verifiedPool.removeAll { it.ip == h.ip && it.port == h.port }
+                        verifiedPool.add(h)
+                    }
+                    verifiedPool.sortBy { it.latencyMs }
+                    while (verifiedPool.size > 40) verifiedPool.removeAt(verifiedPool.lastIndex)
+                }
+                saveCachedCleanHits()
+            }
+            finalResults
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: Throwable) {
+            emptyList()
         }
     }
 

@@ -233,7 +233,7 @@ class AlanAutoPilotEngine private constructor(context: Context) : AlanEngineCont
         startSelfHealingWatchdog()
         startMemoryLeakGuard()
         triggerInstantGeoLocationProbes(_profiles.value.filter { it.countryCode == "UN" }, allowMicroTunnelForCdn = false)
-        scope.launch { delay(250L); appendLog("[Alan-RIP-Dpi v2.1.0] Core Ready (${xrayCoreManager.getXrayVersion()})") }
+        scope.launch { delay(250L); appendLog("[Alan-RIP-Dpi v2.2.0] Core Ready (${xrayCoreManager.getXrayVersion()})") }
     }
 
     fun bindVpnPermissionRequester(requester: ((() -> Unit) -> Unit)?) {
@@ -404,6 +404,21 @@ class AlanAutoPilotEngine private constructor(context: Context) : AlanEngineCont
                 executeHuntBestAndConnect(gen)
             }
         }
+    }
+
+    private fun resolveLockedVectorId(profile: ProfileItem?, cfg: EngineSettings): String? {
+        val profPref = profile?.preferredVectorId?.trim().orEmpty()
+        if (profPref.isNotBlank() && !profPref.equals("AUTO", ignoreCase = true)) {
+            return profPref
+        }
+        val globalLocked = cfg.methodLocked ||
+            cfg.engineMode.equals("manual", ignoreCase = true) ||
+            cfg.engineMode.equals("manual_lock", ignoreCase = true)
+        val manVec = cfg.manualVectorId.trim()
+        if (globalLocked && manVec.isNotBlank() && !manVec.equals("AUTO", ignoreCase = true)) {
+            return manVec
+        }
+        return null
     }
 
     override fun selectConfig(index: Int) {
@@ -1034,7 +1049,12 @@ class AlanAutoPilotEngine private constructor(context: Context) : AlanEngineCont
                 "requireYoutube6s" -> cur = cur.copy(requireYoutube6s = v as? Boolean ?: cur.requireYoutube6s)
                 "verifyUploadStream" -> cur = cur.copy(verifyUploadStream = v as? Boolean ?: cur.verifyUploadStream)
                 "selfHealingWatchdog" -> cur = cur.copy(selfHealingWatchdog = v as? Boolean ?: cur.selfHealingWatchdog)
-                "engineMode" -> cur = cur.copy(engineMode = v.toString())
+                "engineMode" -> {
+                    val em = v.toString()
+                    val isManualEm = em.equals("manual", ignoreCase = true) || em.equals("manual_lock", ignoreCase = true)
+                    cur = cur.copy(engineMode = em, methodLocked = isManualEm)
+                    liveBridge?.setMethodLocked(isManualEm)
+                }
                 "fragmentEnabled" -> cur = cur.copy(fragmentEnabled = v as? Boolean ?: cur.fragmentEnabled)
                 "fragmentPackets" -> cur = cur.copy(fragmentPackets = v.toString())
                 "fragmentLength" -> cur = cur.copy(fragmentLength = v.toString())
@@ -1044,7 +1064,21 @@ class AlanAutoPilotEngine private constructor(context: Context) : AlanEngineCont
                 "wsEarlyData" -> cur = cur.copy(wsEarlyData = (v as? Number)?.toInt() ?: cur.wsEarlyData)
                 "muxEnabled" -> cur = cur.copy(muxEnabled = v as? Boolean ?: cur.muxEnabled)
                 "muxConcurrency" -> cur = cur.copy(muxConcurrency = (v as? Number)?.toInt() ?: cur.muxConcurrency)
-                "manualVectorId" -> cur = cur.copy(manualVectorId = v.toString())
+                "manualVectorId" -> {
+                    val mv = v.toString().trim()
+                    val lockNow = mv.isNotBlank() && !mv.equals("AUTO", ignoreCase = true)
+                    cur = cur.copy(
+                        manualVectorId = if (lockNow) mv else "AUTO",
+                        methodLocked = lockNow,
+                        engineMode = if (lockNow) "manual_lock" else if (cur.engineMode == "manual_lock") "auto_hybrid" else cur.engineMode
+                    )
+                    liveBridge?.setMethodLocked(lockNow)
+                }
+                "methodLocked" -> {
+                    val lk = v as? Boolean ?: cur.methodLocked
+                    cur = cur.copy(methodLocked = lk)
+                    liveBridge?.setMethodLocked(lk)
+                }
                 "forwardStrideBytes" -> cur = cur.copy(forwardStrideBytes = (v as? Number)?.toInt() ?: cur.forwardStrideBytes)
                 "strideJitterBytes" -> cur = cur.copy(strideJitterBytes = (v as? Number)?.toInt() ?: cur.strideJitterBytes)
                 "tunMtu" -> cur = cur.copy(tunMtu = (v as? Number)?.toInt() ?: cur.tunMtu)
@@ -1403,6 +1437,110 @@ class AlanAutoPilotEngine private constructor(context: Context) : AlanEngineCont
                 )
             }
             appendLog("Loaded ${list.size} Clean-IP subnet(s) from GitHub.")
+        }
+    }
+
+    override fun startUniversalIpScan(
+        platform: String,
+        sourceMode: String,
+        customTargets: String,
+        portsCsv: String,
+        customSni: String,
+        maxResults: Int
+    ) {
+        cleanIpScanJob?.cancel()
+        cleanIpScanJob = scope.launch {
+            val plat = platform.trim().lowercase(Locale.US).ifBlank { "cloudflare" }
+            val ports = CleanIpScannerEngine.parsePortList(portsCsv)
+            val firstPort = ports.firstOrNull() ?: 443
+            _cleanIpState.update {
+                it.copy(
+                    isRunning = true,
+                    sourceMode = sourceMode,
+                    port = firstPort,
+                    platform = plat,
+                    portsCsv = ports.joinToString(","),
+                    customSni = customSni.trim(),
+                    percent = 2,
+                    summary = "در حال آماده‌سازی اهداف اسکن ($plat • پورت: ${ports.joinToString(",")})..."
+                )
+            }
+            try {
+                var explicitTargets: List<Pair<String, Int?>> = emptyList()
+                var effectiveSni = customSni.trim()
+                val subnets: List<String> = when {
+                    sourceMode == "custom" || sourceMode == "file" || plat == "custom" -> {
+                        val parsed = cleanIpEngine.parseUniversalTargets(customTargets)
+                        explicitTargets = parsed.explicitEndpoints
+                        if (effectiveSni.isBlank() && parsed.inferredSni.isNotBlank()) {
+                            effectiveSni = parsed.inferredSni
+                        }
+                        if (parsed.cidrs.isNotEmpty() || explicitTargets.isNotEmpty()) {
+                            parsed.cidrs
+                        } else {
+                            CleanIpScannerEngine.defaultSubnetsForPlatform(plat)
+                        }
+                    }
+                    sourceMode == "github" && plat == "cloudflare" -> {
+                        cleanIpEngine.fetchSubnetsFromGithub(_settings.value.subnetsRepoUrl)
+                    }
+                    else -> CleanIpScannerEngine.defaultSubnetsForPlatform(plat)
+                }
+
+                val targetDesc = buildString {
+                    if (explicitTargets.isNotEmpty()) append("${explicitTargets.size} آی‌پی مستقیم")
+                    if (subnets.isNotEmpty()) {
+                        if (isNotEmpty()) append(" + ")
+                        append("${subnets.size} رنج")
+                    }
+                }.ifBlank { "پیش‌فرض" }
+
+                _cleanIpState.update {
+                    it.copy(
+                        loadedSubnetsCount = subnets.size + explicitTargets.size,
+                        summary = "اسکن موازی [$plat] روی $targetDesc (پورت ${ports.joinToString(",")})..."
+                    )
+                }
+                appendLog("[IP-Scanner] شروع اسکن جامع | Platform=$plat | Targets=$targetDesc | Ports=${ports.joinToString(",")} | SNI=${effectiveSni.ifBlank { "AUTO" }}")
+
+                val results = cleanIpEngine.scanUniversalIps(
+                    platform = plat,
+                    subnets = subnets,
+                    explicitTargets = explicitTargets,
+                    ports = ports,
+                    customSni = effectiveSni,
+                    maxResults = maxResults.coerceIn(5, 60),
+                    totalCandidates = 190,
+                    onProgress = { pct, tested, total, hits ->
+                        _cleanIpState.update { st ->
+                            st.copy(
+                                percent = pct,
+                                summary = "تست‌شده: $tested/$total  •  سالم: $hits  •  [$plat]"
+                            )
+                        }
+                    },
+                    onHitUpdate = { liveHits ->
+                        _cleanIpHits.value = liveHits
+                    }
+                )
+                _cleanIpHits.value = results
+                _cleanIpState.update {
+                    it.copy(
+                        isRunning = false,
+                        percent = 100,
+                        summary = if (results.isNotEmpty()) {
+                            "اسکن کامل شد: ${results.size} آی‌پی سالم [$plat] (بهترین: ${results.first().latencyMs}ms)"
+                        } else {
+                            "آی‌پی پاسخگویی یافت نشد؛ پورت، SNI یا رنج‌ها را تغییر دهید."
+                        }
+                    )
+                }
+                appendLog("[IP-Scanner] پایان اسکن [$plat]: ${results.size} آی‌پی سالم تایید شد.")
+            } catch (_: CancellationException) {
+                _cleanIpState.update { it.copy(isRunning = false, summary = "اسکن IP متوقف شد.") }
+            } finally {
+                _cleanIpState.update { it.copy(isRunning = false) }
+            }
         }
     }
 
@@ -3189,9 +3327,9 @@ class AlanAutoPilotEngine private constructor(context: Context) : AlanEngineCont
     }
 
     private fun startManualConnect(index: Int) {
-        val item = _profiles.value.getOrNull(index) ?: return
-        val vec = if (!_settings.value.applyDpiOnUserAuto) "VEC-00" else item.cachedVectorId.ifBlank { item.preferredVectorId }
-        connectScannedProfile(index, if (vec == "AUTO") "" else vec, item.host)
+        if (index !in _profiles.value.indices) return
+        selectConfigInternal(index, autoReconnectIfConnected = false)
+        startSmartConnect()
     }
 
 
@@ -3964,6 +4102,15 @@ class AlanAutoPilotEngine private constructor(context: Context) : AlanEngineCont
             initialRawPassthrough = isPureRaw,
             socks5DynamicMode = isEnt,
             verboseSessionLogs = _settings.value.deepLogEnabled,
+            initialMethodLocked = resolveLockedVectorId(_profiles.value.getOrNull(_selectedIndex.value), _settings.value) != null,
+            initialAlternateHosts = buildList {
+                val activeProf = _profiles.value.getOrNull(_selectedIndex.value)
+                if (activeProf != null && cleanIpEngine.isCloudflareEdgeProfile(activeProf)) {
+                    val bestCarrierIp = AlanCarrierMemory.getBestCleanIpForCarrier(AlanCarrierMemory.detectCurrentCarrier(appContext))
+                    if (bestCarrierIp.isNotBlank()) add(bestCarrierIp)
+                    cleanIpEngine.getCachedHits().take(2).forEach { add(it.ip) }
+                }
+            },
             protectSocket = { sock -> AlanVpnService.protectRawSocket(sock) },
             onLog = { m -> appendLog(m) }
         )
@@ -4636,6 +4783,13 @@ class AlanAutoPilotEngine private constructor(context: Context) : AlanEngineCont
                     val learned = AlanCarrierMemory.getTopVectorIdsForCarrier(AlanCarrierMemory.detectCurrentCarrier(appContext))
                     val plan = UriConfigCodec.buildVectorPlan(activeProfile, cfg, learned)
 
+                    val lockedVec = resolveLockedVectorId(activeProfile, cfg)
+                    if (lockedVec != null) {
+                        appendLog("Watchdog: متد روی $lockedVec قفل است — بازیابی سوکت‌ها و استخر گرم روی همین متد...")
+                        bridge.setMethodLocked(true)
+                        bridge.dropActiveConnections()
+                        continue
+                    }
                     appendLog("Watchdog healing: rotating vector from $curId...")
                     var healed = false
                     for (candidate in plan) {
@@ -5299,6 +5453,7 @@ class AlanAutoPilotEngine private constructor(context: Context) : AlanEngineCont
                         customBlockedDomains = j.optString("customBlockedDomains", ""),
                         deepLogEnabled = j.optBoolean("deepLogEnabled", false),
                         memoryAuditIntervalMin = j.optInt("memoryAuditIntervalMin", 20),
+                        methodLocked = j.optBoolean("methodLocked", false),
                         preferredAutoCountry = j.optString("preferredAutoCountry", "AUTO"),
                         autoRenameOnScan = j.optBoolean("autoRenameOnScan", true)
                     )
@@ -5470,6 +5625,7 @@ class AlanAutoPilotEngine private constructor(context: Context) : AlanEngineCont
                     put("customBlockedDomains", s.customBlockedDomains)
                     put("deepLogEnabled", s.deepLogEnabled)
                     put("memoryAuditIntervalMin", s.memoryAuditIntervalMin)
+                    put("methodLocked", s.methodLocked)
                     put("autoMethodStatus", _autoMethodStatus.value)
                     put("bridgePort", configuredBridgePort)
                     put("selectedProfileUid", _profiles.value.getOrNull(_selectedIndex.value)?.uid ?: selectedProfileUidPersist)

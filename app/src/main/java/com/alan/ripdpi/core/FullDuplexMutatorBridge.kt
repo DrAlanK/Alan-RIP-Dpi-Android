@@ -1,6 +1,7 @@
 package com.alan.ripdpi.core
 
 import android.os.ParcelFileDescriptor
+import android.os.SystemClock
 import android.system.Os
 import android.system.OsConstants
 import com.alan.ripdpi.model.BypassVector
@@ -14,6 +15,7 @@ import java.io.InputStream
 import java.io.OutputStream
 import java.net.BindException
 import java.net.Inet4Address
+import java.net.Inet6Address
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.ServerSocket
@@ -21,6 +23,7 @@ import java.net.Socket
 import java.net.SocketTimeoutException
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ConcurrentLinkedQueue
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.SynchronousQueue
 import java.util.concurrent.ThreadFactory
@@ -43,6 +46,8 @@ class FullDuplexMutatorBridge(
     initialRawPassthrough: Boolean = false,
     val socks5DynamicMode: Boolean = false,
     private val verboseSessionLogs: Boolean = false,
+    initialMethodLocked: Boolean = false,
+    initialAlternateHosts: List<String> = emptyList(),
     private val protectSocket: ((Socket) -> Boolean)? = null,
     private val onLog: ((String) -> Unit)? = null
 ) {
@@ -55,10 +60,14 @@ class FullDuplexMutatorBridge(
         private const val TCP_MAXSEG_VALUE = 1220
         private const val STREAM_CHUNK_SIZE = 32768
         private const val UPLINK_SHIELD_WINDOW_BYTES = 16384
-        private const val CONNECT_TIMEOUT_MS = 6500
-        private const val HANDSHAKE_READ_TIMEOUT_MS = 6500
+        private const val HANDSHAKE_READ_TIMEOUT_MS = 4500
 
-        private val dohResolutionCache = ConcurrentHashMap<String, InetAddress>()
+        // Warm Socket Pool parameters (event-driven replenishment -> zero idle battery!)
+        private const val WARM_POOL_TARGET = 3
+        private const val WARM_SOCKET_MAX_AGE_MS = 22_000L
+        private const val DEAD_PATH_COOLDOWN_MS = 12_000L
+
+        private val dohResolutionCache = ConcurrentHashMap<String, List<InetAddress>>()
         private val bufferPool = ConcurrentLinkedQueue<ByteArray>()
 
         private fun borrowBuffer(): ByteArray = bufferPool.poll() ?: ByteArray(STREAM_CHUNK_SIZE)
@@ -92,17 +101,17 @@ class FullDuplexMutatorBridge(
                 try { s.bind(InetSocketAddress(0)) } catch (_: Throwable) {}
                 AlanVpnService.protectRawSocket(s)
             }
-            override fun createSocket(h: String?, p: Int): Socket = createSocket().apply { connect(InetSocketAddress(h, p), 2500) }
+            override fun createSocket(h: String?, p: Int): Socket = createSocket().apply { connect(InetSocketAddress(h, p), 2200) }
             override fun createSocket(h: String?, p: Int, lh: InetAddress?, lp: Int): Socket = base.createSocket(h, p, lh, lp)
-            override fun createSocket(h: InetAddress?, p: Int): Socket = createSocket().apply { connect(InetSocketAddress(h, p), 2500) }
+            override fun createSocket(h: InetAddress?, p: Int): Socket = createSocket().apply { connect(InetSocketAddress(h, p), 2200) }
             override fun createSocket(a: InetAddress?, p: Int, la: InetAddress?, lp: Int): Socket = base.createSocket(a, p, la, lp)
         }
 
         private val dohClient: OkHttpClient by lazy {
             OkHttpClient.Builder()
                 .socketFactory(dohSocketFactory)
-                .connectTimeout(2000, TimeUnit.MILLISECONDS)
-                .readTimeout(2000, TimeUnit.MILLISECONDS)
+                .connectTimeout(1800, TimeUnit.MILLISECONDS)
+                .readTimeout(1800, TimeUnit.MILLISECONDS)
                 .retryOnConnectionFailure(false)
                 .build()
         }
@@ -126,7 +135,39 @@ class FullDuplexMutatorBridge(
         val vector: BypassVector,
         val customStride: Int,
         val jitterBytes: Int,
-        val rawPassthrough: Boolean
+        val rawPassthrough: Boolean,
+        val methodLocked: Boolean
+    ) {
+        val routeSignature: String get() = "$remoteHost:$remotePort"
+    }
+
+    private data class WarmEntry(
+        val socket: Socket,
+        val address: InetAddress,
+        val port: Int,
+        val createdAtMs: Long,
+        val tcpMs: Int,
+        val routeSig: String
+    )
+
+    private data class RaceCandidate(
+        val address: InetAddress,
+        val port: Int,
+        val vector: BypassVector,
+        val tag: String
+    ) {
+        val pathKey: String get() = "${address.hostAddress}:$port:${vector.vectorId}"
+    }
+
+    private data class HandshakeWin(
+        val socket: Socket,
+        val pfd: ParcelFileDescriptor?,
+        val candidate: RaceCandidate,
+        val tcpMs: Int,
+        val sentBytes: Int,
+        val firstReply: ByteArray?,
+        val firstReplyLen: Int,
+        val trace: String
     )
 
     private val routeRef = AtomicReference(
@@ -136,21 +177,33 @@ class FullDuplexMutatorBridge(
             vector = initialVector,
             customStride = initialCustomStride,
             jitterBytes = initialJitterBytes,
-            rawPassthrough = initialRawPassthrough || initialVector.family == "DIRECT"
+            rawPassthrough = initialRawPassthrough || initialVector.family == "DIRECT",
+            methodLocked = initialMethodLocked
         )
     )
-    private val cachedAddressRef = AtomicReference<Pair<String, InetAddress>?>(null)
+    private val alternateHosts = CopyOnWriteArrayList<String>(
+        initialAlternateHosts.map { it.trim().removePrefix("[").removeSuffix("]") }.filter { it.isNotEmpty() }
+    )
+    private val cachedAddressesRef = AtomicReference<Pair<String, List<InetAddress>>?>(null)
     private val running = AtomicBoolean(false)
     private val sessionSeq = AtomicInteger(0)
     private var serverSocket: ServerSocket? = null
 
+    // Warm Socket Pool + Fast Adaptive Death Detection state
+    private val warmPool = ConcurrentLinkedQueue<WarmEntry>()
+    private val warmReplenishing = AtomicBoolean(false)
+    private val lastWarmReplenishMs = AtomicLong(0L)
+    private val needsRace = AtomicBoolean(true)
+    private val emaRttMs = AtomicInteger(220)
+    private val deadPathCooldowns = ConcurrentHashMap<String, Long>()
     private val liveSockets = ConcurrentHashMap<Socket, Long>()
+
     val txBytesTotal: AtomicLong = AtomicLong(0L)
     val rxBytesTotal: AtomicLong = AtomicLong(0L)
 
     private val ioPool = ThreadPoolExecutor(
-        2,
-        128,
+        1,
+        144,
         15L,
         TimeUnit.SECONDS,
         SynchronousQueue(),
@@ -174,12 +227,150 @@ class FullDuplexMutatorBridge(
     val rxBytes: Long get() = rxBytesTotal.get()
     val activeSessionCount: Int get() = (liveSockets.size / 2).coerceAtLeast(0)
     val activeSessions: Int get() = activeSessionCount
+    val warmPoolSize: Int get() = warmPool.size
+    val adaptiveRttMs: Int get() = emaRttMs.get()
 
     fun getCurrentVector(): BypassVector = routeRef.get().vector
 
     fun resetCounters() {
         txBytesTotal.set(0L)
         rxBytesTotal.set(0L)
+    }
+
+    fun setMethodLocked(locked: Boolean) {
+        val cur = routeRef.get()
+        routeRef.set(cur.copy(methodLocked = locked))
+    }
+
+    fun setAlternateEndpoints(hosts: List<String>) {
+        alternateHosts.clear()
+        hosts.map { it.trim().removePrefix("[").removeSuffix("]") }
+            .filter { it.isNotEmpty() && !isPoisonedIp(it) }
+            .distinct()
+            .take(6)
+            .forEach { alternateHosts.add(it) }
+    }
+
+    private fun computeAdaptiveConnectTimeoutMs(): Int {
+        val rtt = emaRttMs.get().coerceIn(40, 1200)
+        return (rtt * 4 + 450).coerceIn(1100, 3200)
+    }
+
+    private fun computeAdaptiveFirstByteTimeoutMs(): Int {
+        val rtt = emaRttMs.get().coerceIn(40, 1200)
+        return ((rtt * 3.5).toInt() + 350).coerceIn(950, 3000)
+    }
+
+    private fun recordRttSuccess(sampleMs: Int, pathKey: String) {
+        val clean = sampleMs.coerceIn(15, 2500)
+        val prev = emaRttMs.get()
+        emaRttMs.set((prev * 3 + clean) / 4)
+        deadPathCooldowns.remove(pathKey)
+    }
+
+    private fun markPathDead(pathKey: String, reason: String) {
+        deadPathCooldowns[pathKey] = SystemClock.elapsedRealtime() + DEAD_PATH_COOLDOWN_MS
+        needsRace.set(true)
+        if (verboseSessionLogs) {
+            onLog?.invoke("[FastFail] Path dead ($reason): $pathKey -> cooldown ${DEAD_PATH_COOLDOWN_MS / 1000}s")
+        }
+    }
+
+    private fun isPathInCooldown(pathKey: String): Boolean {
+        val until = deadPathCooldowns[pathKey] ?: return false
+        if (SystemClock.elapsedRealtime() >= until) {
+            deadPathCooldowns.remove(pathKey)
+            return false
+        }
+        return true
+    }
+
+    private fun drainWarmPool() {
+        while (true) {
+            val e = warmPool.poll() ?: break
+            try { e.socket.close() } catch (_: Throwable) {}
+        }
+    }
+
+    private fun scheduleWarmPoolReplenish() {
+        if (!running.get() || socks5DynamicMode) return
+        val cfg = routeRef.get()
+        if (cfg.remoteHost.isBlank()) return
+        if (warmPool.size >= WARM_POOL_TARGET) return
+        val nowMs = SystemClock.elapsedRealtime()
+        if (warmPool.isNotEmpty() && nowMs - lastWarmReplenishMs.get() < 2000L) return
+        if (!warmReplenishing.compareAndSet(false, true)) return
+        lastWarmReplenishMs.set(nowMs)
+
+        ioPool.execute {
+            try {
+                val now = SystemClock.elapsedRealtime()
+                // Evict stale warm sockets first
+                val it = warmPool.iterator()
+                while (it.hasNext()) {
+                    val e = it.next()
+                    if (e.routeSig != cfg.routeSignature || e.socket.isClosed || !e.socket.isConnected || (now - e.createdAtMs) > WARM_SOCKET_MAX_AGE_MS) {
+                        it.remove()
+                        try { e.socket.close() } catch (_: Throwable) {}
+                    }
+                }
+
+                val needed = (WARM_POOL_TARGET - warmPool.size).coerceIn(0, WARM_POOL_TARGET)
+                if (needed <= 0 || !running.get()) return@execute
+
+                val addrs = resolveAllTargetAddresses(cfg.remoteHost)
+                if (addrs.isEmpty()) return@execute
+
+                val healthyAddrs = addrs.filter { !isPathInCooldown("${it.hostAddress}:${cfg.remotePort}:${cfg.vector.vectorId}") }
+                    .ifEmpty { addrs }
+
+                val latch = CountDownLatch(needed)
+                for (i in 0 until needed) {
+                    val targetAddr = healthyAddrs[i % healthyAddrs.size]
+                    ioPool.execute {
+                        try {
+                            if (!running.get()) return@execute
+                            val curCfg = routeRef.get()
+                            if (curCfg.routeSignature != cfg.routeSignature) return@execute
+                            val (sock, tcpMs) = openTunedRemoteSocket(targetAddr, cfg.remotePort, computeAdaptiveConnectTimeoutMs())
+                            if (!running.get() || routeRef.get().routeSignature != cfg.routeSignature) {
+                                try { sock.close() } catch (_: Throwable) {}
+                                return@execute
+                            }
+                            warmPool.offer(
+                                WarmEntry(
+                                    socket = sock,
+                                    address = targetAddr,
+                                    port = cfg.remotePort,
+                                    createdAtMs = SystemClock.elapsedRealtime(),
+                                    tcpMs = tcpMs,
+                                    routeSig = cfg.routeSignature
+                                )
+                            )
+                        } catch (_: Throwable) {
+                        } finally {
+                            latch.countDown()
+                        }
+                    }
+                }
+                try { latch.await(3200L, TimeUnit.MILLISECONDS) } catch (_: InterruptedException) {}
+            } catch (_: Throwable) {
+            } finally {
+                warmReplenishing.set(false)
+            }
+        }
+    }
+
+    private fun borrowWarmSocket(routeSig: String): WarmEntry? {
+        val now = SystemClock.elapsedRealtime()
+        while (true) {
+            val e = warmPool.poll() ?: return null
+            if (e.routeSig == routeSig && !e.socket.isClosed && e.socket.isConnected && (now - e.createdAtMs) <= WARM_SOCKET_MAX_AGE_MS) {
+                scheduleWarmPoolReplenish()
+                return e
+            }
+            try { e.socket.close() } catch (_: Throwable) {}
+        }
     }
 
     fun sweepDeadSockets(): Int {
@@ -194,6 +385,16 @@ class FullDuplexMutatorBridge(
                 cleaned++
             }
         }
+        val now = SystemClock.elapsedRealtime()
+        val wit = warmPool.iterator()
+        while (wit.hasNext()) {
+            val w = wit.next()
+            if (w.socket.isClosed || !w.socket.isConnected || (now - w.createdAtMs) > WARM_SOCKET_MAX_AGE_MS) {
+                try { w.socket.close() } catch (_: Throwable) {}
+                wit.remove()
+                cleaned++
+            }
+        }
         return cleaned
     }
 
@@ -201,7 +402,8 @@ class FullDuplexMutatorBridge(
         vector: BypassVector,
         customStride: Int = 400,
         jitterBytes: Int = 20,
-        rawPassthrough: Boolean = false
+        rawPassthrough: Boolean = false,
+        methodLocked: Boolean? = null
     ) {
         val cur = routeRef.get()
         routeRef.set(
@@ -209,7 +411,8 @@ class FullDuplexMutatorBridge(
                 vector = vector,
                 customStride = customStride,
                 jitterBytes = jitterBytes,
-                rawPassthrough = rawPassthrough || vector.family == "DIRECT"
+                rawPassthrough = rawPassthrough || vector.family == "DIRECT",
+                methodLocked = methodLocked ?: cur.methodLocked
             )
         )
     }
@@ -221,12 +424,17 @@ class FullDuplexMutatorBridge(
         customStride: Int = 400,
         jitterBytes: Int = 20,
         rawPassthrough: Boolean = false,
-        flushExistingPool: Boolean = false
+        flushExistingPool: Boolean = false,
+        methodLocked: Boolean? = null
     ) {
         val cleanHost = remoteHost.trim().removePrefix("[").removeSuffix("]")
         val prev = routeRef.get()
-        if (prev.remoteHost != cleanHost) {
-            cachedAddressRef.set(null)
+        val hostChanged = prev.remoteHost != cleanHost || prev.remotePort != remotePort
+        if (hostChanged) {
+            cachedAddressesRef.set(null)
+            drainWarmPool()
+            deadPathCooldowns.clear()
+            needsRace.set(true)
         }
         val effectivePass = rawPassthrough || vector.family == "DIRECT"
         routeRef.set(
@@ -236,26 +444,35 @@ class FullDuplexMutatorBridge(
                 vector = vector,
                 customStride = customStride,
                 jitterBytes = jitterBytes,
-                rawPassthrough = effectivePass
+                rawPassthrough = effectivePass,
+                methodLocked = methodLocked ?: prev.methodLocked
             )
         )
         if (flushExistingPool) {
             dropActiveConnections()
         }
+        if (running.get() && !socks5DynamicMode && cleanHost.isNotBlank()) {
+            scheduleWarmPoolReplenish()
+        }
     }
 
     fun updateEndpoint(remoteHost: String, remotePort: Int, flushExisting: Boolean = true) {
         val cur = routeRef.get()
-        updateRoute(remoteHost, remotePort, cur.vector, cur.customStride, cur.jitterBytes, cur.rawPassthrough, flushExisting)
+        updateRoute(remoteHost, remotePort, cur.vector, cur.customStride, cur.jitterBytes, cur.rawPassthrough, flushExisting, cur.methodLocked)
     }
 
     fun dropActiveConnections() {
+        drainWarmPool()
         val snapshot = liveSockets.keys.toList()
         liveSockets.clear()
         for (s in snapshot) {
             try { s.shutdownInput() } catch (_: Throwable) {}
             try { s.shutdownOutput() } catch (_: Throwable) {}
             try { s.close() } catch (_: Throwable) {}
+        }
+        needsRace.set(true)
+        if (running.get() && !socks5DynamicMode) {
+            scheduleWarmPoolReplenish()
         }
     }
 
@@ -272,8 +489,12 @@ class FullDuplexMutatorBridge(
         }
         boundPort = srv.localPort
         serverSocket = srv
-        onLog?.invoke("[Bridge] Active 127.0.0.1:$boundPort (RX=512KB, TX=96KB, MSS=$TCP_MAXSEG_VALUE)")
+        needsRace.set(true)
+        onLog?.invoke("[Bridge] Active 127.0.0.1:$boundPort (WarmPool=$WARM_POOL_TARGET, Racing=ON, RX=512KB, MSS=$TCP_MAXSEG_VALUE)")
         ioPool.execute { acceptLoop(srv) }
+        if (!socks5DynamicMode && routeRef.get().remoteHost.isNotBlank()) {
+            scheduleWarmPoolReplenish()
+        }
         return boundPort
     }
 
@@ -281,7 +502,14 @@ class FullDuplexMutatorBridge(
         running.set(false)
         try { serverSocket?.close() } catch (_: Throwable) {}
         serverSocket = null
-        dropActiveConnections()
+        drainWarmPool()
+        val snapshot = liveSockets.keys.toList()
+        liveSockets.clear()
+        for (s in snapshot) {
+            try { s.shutdownInput() } catch (_: Throwable) {}
+            try { s.shutdownOutput() } catch (_: Throwable) {}
+            try { s.close() } catch (_: Throwable) {}
+        }
         try { ioPool.shutdownNow() } catch (_: Throwable) {}
     }
 
@@ -297,64 +525,312 @@ class FullDuplexMutatorBridge(
         }
     }
 
-    private fun resolveTargetAddress(host: String): InetAddress {
+    private fun resolveAllTargetAddresses(host: String): List<InetAddress> {
         val clean = host.trim().removePrefix("[").removeSuffix("]")
-        cachedAddressRef.get()?.let { (h, addr) ->
-            if (h == clean) return addr
+        cachedAddressesRef.get()?.let { (h, addrs) ->
+            if (h == clean && addrs.isNotEmpty()) return addrs
         }
         dohResolutionCache[clean]?.let { cached ->
-            cachedAddressRef.set(clean to cached)
-            return cached
+            if (cached.isNotEmpty()) {
+                cachedAddressesRef.set(clean to cached)
+                return cached
+            }
+        }
+
+        val collected = ArrayList<InetAddress>(4)
+        val seenIp = HashSet<String>()
+
+        fun addIfValid(addr: InetAddress) {
+            val ipStr = addr.hostAddress.orEmpty()
+            if (!isPoisonedIp(ipStr) && seenIp.add(ipStr)) {
+                collected.add(addr)
+            }
         }
 
         if (clean.all { it.isDigit() || it == '.' } || clean.contains(":")) {
-            val numeric = InetAddress.getByName(clean)
-            cachedAddressRef.set(clean to numeric)
-            return numeric
-        }
-
-        try {
-            val all = InetAddress.getAllByName(clean)
-            val valid = all.filter { !isPoisonedIp(it.hostAddress.orEmpty()) }
-            val picked = valid.firstOrNull { it is Inet4Address } ?: valid.firstOrNull()
-            if (picked != null) {
-                dohResolutionCache[clean] = picked
-                cachedAddressRef.set(clean to picked)
-                return picked
-            }
-        } catch (_: Throwable) {
-        }
-
-        for (dohUrl in listOf(
-            "https://1.1.1.1/dns-query?name=$clean&type=A",
-            "https://8.8.8.8/resolve?name=$clean&type=A",
-            "https://9.9.9.9:5053/dns-query?name=$clean&type=A"
-        )) {
+            try { addIfValid(InetAddress.getByName(clean)) } catch (_: Throwable) {}
+        } else {
             try {
-                val req = Request.Builder().url(dohUrl).header("Accept", "application/dns-json").get().build()
-                dohClient.newCall(req).execute().use { resp ->
-                    if (resp.isSuccessful) {
-                        val ans = JSONObject(resp.body?.string().orEmpty()).optJSONArray("Answer")
-                        if (ans != null) {
-                            for (i in 0 until ans.length()) {
-                                val rec = ans.getJSONObject(i)
-                                if (rec.optInt("type") == 1) {
-                                    val ipStr = rec.optString("data", "").trim()
-                                    if (!isPoisonedIp(ipStr)) {
-                                        val resolved = InetAddress.getByName(ipStr)
-                                        dohResolutionCache[clean] = resolved
-                                        cachedAddressRef.set(clean to resolved)
-                                        return resolved
+                val all = InetAddress.getAllByName(clean)
+                // Order: IPv4 first, then IPv6 (enables IPv4 vs IPv6 racing!)
+                all.filterIsInstance<Inet4Address>().forEach { addIfValid(it) }
+                all.filterIsInstance<Inet6Address>().forEach { addIfValid(it) }
+            } catch (_: Throwable) {
+            }
+
+            if (collected.isEmpty()) {
+                for (dohUrl in listOf(
+                    "https://1.1.1.1/dns-query?name=$clean&type=A",
+                    "https://8.8.8.8/resolve?name=$clean&type=A",
+                    "https://9.9.9.9:5053/dns-query?name=$clean&type=A"
+                )) {
+                    try {
+                        val req = Request.Builder().url(dohUrl).header("Accept", "application/dns-json").get().build()
+                        dohClient.newCall(req).execute().use { resp ->
+                            if (resp.isSuccessful) {
+                                val ans = JSONObject(resp.body?.string().orEmpty()).optJSONArray("Answer")
+                                if (ans != null) {
+                                    for (i in 0 until ans.length()) {
+                                        val rec = ans.getJSONObject(i)
+                                        if (rec.optInt("type") == 1 || rec.optInt("type") == 28) {
+                                            val ipStr = rec.optString("data", "").trim()
+                                            if (!isPoisonedIp(ipStr)) {
+                                                try { addIfValid(InetAddress.getByName(ipStr)) } catch (_: Throwable) {}
+                                            }
+                                        }
                                     }
                                 }
                             }
                         }
+                        if (collected.isNotEmpty()) break
+                    } catch (_: Throwable) {
                     }
                 }
-            } catch (_: Throwable) {
             }
         }
-        return InetAddress.getByName(clean)
+
+        // Append alternate edge endpoints (e.g. cached Clean IPs) for multi-path racing
+        for (alt in alternateHosts) {
+            if (collected.size >= 4) break
+            if (alt.equals(clean, ignoreCase = true)) continue
+            if (alt.all { it.isDigit() || it == '.' } || alt.contains(":")) {
+                try { addIfValid(InetAddress.getByName(alt)) } catch (_: Throwable) {}
+            }
+        }
+
+        if (collected.isEmpty()) {
+            try { collected.add(InetAddress.getByName(clean)) } catch (_: Throwable) {}
+        }
+
+        if (collected.isNotEmpty()) {
+            dohResolutionCache[clean] = collected
+            cachedAddressesRef.set(clean to collected)
+        }
+        return collected
+    }
+
+    private fun openTunedRemoteSocket(addr: InetAddress, port: Int, connectTimeoutMs: Int): Pair<Socket, Int> {
+        val sock = Socket()
+        try {
+            if (addr is Inet4Address) {
+                try { sock.bind(InetSocketAddress(0)) } catch (_: Throwable) {}
+            }
+            try { protectSocket?.invoke(sock) } catch (_: Throwable) {}
+            AlanVpnService.protectRawSocket(sock)
+            sock.tcpNoDelay = true
+            sock.keepAlive = true
+            try {
+                sock.receiveBufferSize = RX_SOCK_BUF
+                sock.sendBufferSize = TX_ASYMMETRIC_BUF
+            } catch (_: Throwable) {}
+
+            val t0 = System.nanoTime()
+            sock.connect(InetSocketAddress(addr, port), connectTimeoutMs)
+            val tcpMs = ((System.nanoTime() - t0) / 1_000_000L).toInt().coerceAtLeast(1)
+            AlanVpnService.protectRawSocket(sock)
+            return sock to tcpMs
+        } catch (t: Throwable) {
+            try { sock.close() } catch (_: Throwable) {}
+            throw t
+        }
+    }
+
+    private fun attachNativeOptions(sock: Socket, rawPassthrough: Boolean): ParcelFileDescriptor? {
+        if (rawPassthrough) return null
+        val pfd = try { ParcelFileDescriptor.fromSocket(sock) } catch (_: Throwable) { null }
+        if (pfd != null) {
+            try {
+                Os.setsockoptInt(pfd.fileDescriptor, OsConstants.IPPROTO_TCP, TCP_MAXSEG_OPT, TCP_MAXSEG_VALUE)
+            } catch (_: Throwable) {}
+            AlanNativeSocket.tuneTcpSocket(pfd.fd, TX_ASYMMETRIC_BUF)
+        }
+        return pfd
+    }
+
+    private fun buildRaceCandidates(
+        host: String,
+        port: Int,
+        cfg: RouteConfig,
+        excludePathKey: String? = null
+    ): List<RaceCandidate> {
+        val addrs = resolveAllTargetAddresses(host)
+        if (addrs.isEmpty()) return emptyList()
+
+        val result = ArrayList<RaceCandidate>(3)
+        val seenKeys = HashSet<String>()
+
+        fun tryAdd(addr: InetAddress, vec: BypassVector, tag: String) {
+            val cand = RaceCandidate(addr, port, vec, tag)
+            if (cand.pathKey != excludePathKey && seenKeys.add(cand.pathKey)) {
+                result.add(cand)
+            }
+        }
+
+        // Prefer non-cooldown addresses first
+        val orderedAddrs = addrs.sortedBy { if (isPathInCooldown("${it.hostAddress}:$port:${cfg.vector.vectorId}")) 1 else 0 }
+        val primaryAddr = orderedAddrs.first()
+
+        // Path 1: Primary IP + Active Vector
+        tryAdd(primaryAddr, cfg.vector, if (primaryAddr is Inet6Address) "IPv6" else "IPv4-Main")
+
+        // Path 2: Alternate IP (prefers IPv6 vs IPv4 diversity, or 2nd edge/clean IP) + Active Vector
+        val ipv6Alt = orderedAddrs.firstOrNull { it is Inet6Address && it != primaryAddr }
+        val ipv4Alt = orderedAddrs.firstOrNull { it is Inet4Address && it != primaryAddr }
+        val secondAddr = ipv6Alt ?: ipv4Alt
+        if (secondAddr != null) {
+            tryAdd(secondAddr, cfg.vector, if (secondAddr is Inet6Address) "IPv6-Race" else "AltIP-Race")
+        }
+
+        // Path 3: Distinct Bypass Vector ONLY when method is NOT locked by user!
+        if (!cfg.methodLocked && !cfg.rawPassthrough && result.size < 3) {
+            val altVecId = when (cfg.vector.vectorId) {
+                "VEC-27" -> "VEC-28"
+                "VEC-28" -> "VEC-24"
+                "VEC-24" -> "VEC-27"
+                else -> "VEC-27"
+            }
+            val altVec = VectorCatalog.findVector(altVecId)
+            val thirdAddr = orderedAddrs.getOrNull(2) ?: secondAddr ?: primaryAddr
+            tryAdd(thirdAddr, altVec, "VecRace-${altVec.vectorId}")
+        } else if (result.size < 3 && orderedAddrs.size >= 3) {
+            // Method is strictly locked: race a 3rd distinct IP using the EXACT locked vector
+            tryAdd(orderedAddrs[2], cfg.vector, "AltIP2-Locked")
+        }
+
+        if (result.isEmpty()) {
+            result.add(RaceCandidate(primaryAddr, port, cfg.vector, "Fallback"))
+        }
+        return result.take(3)
+    }
+
+    /**
+     * Races 2–3 distinct paths concurrently for TLS ClientHello + immediate first-byte ServerHello verification.
+     * The first path to survive DPI (non-RST, non-EOF, real server reply) wins; all others are closed immediately!
+     */
+    private fun raceTlsHandshake(
+        candidates: List<RaceCandidate>,
+        firstData: ByteArray,
+        cfg: RouteConfig
+    ): HandshakeWin? {
+        if (candidates.isEmpty()) return null
+        val winnerRef = AtomicReference<HandshakeWin?>(null)
+        val doneLatch = CountDownLatch(1)
+        val remaining = AtomicInteger(candidates.size)
+        val connectTimeout = computeAdaptiveConnectTimeoutMs()
+        val firstByteTimeout = computeAdaptiveFirstByteTimeoutMs()
+
+        for (cand in candidates) {
+            ioPool.execute {
+                var sock: Socket? = null
+                var pfd: ParcelFileDescriptor? = null
+                var won = false
+                try {
+                    if (!running.get() || winnerRef.get() != null) return@execute
+                    val (opened, tcpMs) = openTunedRemoteSocket(cand.address, cand.port, connectTimeout)
+                    sock = opened
+                    if (!running.get() || winnerRef.get() != null) return@execute
+
+                    pfd = attachNativeOptions(opened, cfg.rawPassthrough)
+                    val remoteOut = opened.getOutputStream()
+                    val (sent, trace) = TlsByteMutator.transmitClientHello(
+                        sock = opened,
+                        out = remoteOut,
+                        nativeFd = pfd?.fd ?: -1,
+                        chRecord = firstData,
+                        vector = cand.vector,
+                        customStride = cfg.customStride,
+                        jitterBytes = cfg.jitterBytes
+                    )
+
+                    // Fast Death Detection: wait only adaptive RTT-based window for ServerHello (catches DPI RST/blackhole instantly!)
+                    opened.soTimeout = firstByteTimeout
+                    val replyBuf = ByteArray(16384)
+                    val rLen = opened.getInputStream().read(replyBuf)
+                    if (rLen <= 0) {
+                        markPathDead(cand.pathKey, "EOF_HANDSHAKE")
+                        return@execute
+                    }
+                    opened.soTimeout = 0
+                    val replyCopy = replyBuf.copyOf(rLen)
+                    val win = HandshakeWin(
+                        socket = opened,
+                        pfd = pfd,
+                        candidate = cand,
+                        tcpMs = tcpMs,
+                        sentBytes = sent,
+                        firstReply = replyCopy,
+                        firstReplyLen = rLen,
+                        trace = "${cand.tag}|$trace"
+                    )
+                    if (winnerRef.compareAndSet(null, win)) {
+                        won = true
+                        recordRttSuccess(tcpMs, cand.pathKey)
+                        needsRace.set(false)
+                        doneLatch.countDown()
+                    }
+                } catch (t: Throwable) {
+                    markPathDead(cand.pathKey, t.javaClass.simpleName)
+                } finally {
+                    if (!won) {
+                        try { pfd?.close() } catch (_: Throwable) {}
+                        try { sock?.close() } catch (_: Throwable) {}
+                    }
+                    if (remaining.decrementAndGet() == 0) {
+                        doneLatch.countDown()
+                    }
+                }
+            }
+        }
+
+        try {
+            doneLatch.await((connectTimeout + firstByteTimeout + 400).toLong(), TimeUnit.MILLISECONDS)
+        } catch (_: InterruptedException) {
+        }
+        return winnerRef.get()
+    }
+
+    /**
+     * Fast TCP-only race for non-TLS / raw passthrough streams when warm pool is empty or after RST.
+     */
+    private fun raceTcpConnect(candidates: List<RaceCandidate>): Triple<Socket, RaceCandidate, Int>? {
+        if (candidates.isEmpty()) return null
+        val winnerRef = AtomicReference<Triple<Socket, RaceCandidate, Int>?>(null)
+        val doneLatch = CountDownLatch(1)
+        val remaining = AtomicInteger(candidates.size)
+        val connectTimeout = computeAdaptiveConnectTimeoutMs()
+
+        for (cand in candidates) {
+            ioPool.execute {
+                var sock: Socket? = null
+                var won = false
+                try {
+                    if (!running.get() || winnerRef.get() != null) return@execute
+                    val (opened, tcpMs) = openTunedRemoteSocket(cand.address, cand.port, connectTimeout)
+                    sock = opened
+                    if (winnerRef.compareAndSet(null, Triple(opened, cand, tcpMs))) {
+                        won = true
+                        recordRttSuccess(tcpMs, cand.pathKey)
+                        needsRace.set(false)
+                        doneLatch.countDown()
+                    }
+                } catch (t: Throwable) {
+                    markPathDead(cand.pathKey, t.javaClass.simpleName)
+                } finally {
+                    if (!won) {
+                        try { sock?.close() } catch (_: Throwable) {}
+                    }
+                    if (remaining.decrementAndGet() == 0) {
+                        doneLatch.countDown()
+                    }
+                }
+            }
+        }
+
+        try {
+            doneLatch.await((connectTimeout + 300).toLong(), TimeUnit.MILLISECONDS)
+        } catch (_: InterruptedException) {
+        }
+        return winnerRef.get()
     }
 
     private fun readExactInitialFlight(sock: Socket, timeoutMs: Int = HANDSHAKE_READ_TIMEOUT_MS): ByteArray {
@@ -484,7 +960,6 @@ class FullDuplexMutatorBridge(
     ): Boolean {
         if (dataLen <= 0) return fastpathUnlocked
 
-        // Apply regional PMTU / anti-16KB pacing only during initial 64KB DPI window, then full-speed bulk relay!
         if ((vec.hybridMode == "regional_pmtu_1180" || vec.hybridMode == "anti_16kb_flow_stall") && sessionTxBytes <= 65536L) {
             val maxCap = if (vec.hybridMode == "regional_pmtu_1180") 1140 else 880
             if (dataLen > maxCap) {
@@ -580,11 +1055,10 @@ class FullDuplexMutatorBridge(
             return
         }
 
-        val remoteSock = Socket()
         val nowMs = System.currentTimeMillis()
         liveSockets[clientSock] = nowMs
-        liveSockets[remoteSock] = nowMs
 
+        var remoteSock: Socket? = null
         var clientPfd: ParcelFileDescriptor? = null
         var remotePfd: ParcelFileDescriptor? = null
 
@@ -602,52 +1076,21 @@ class FullDuplexMutatorBridge(
                 cfg.remoteHost to cfg.remotePort
             }
 
-            val targetAddr = resolveTargetAddress(effectiveHost)
-            if (targetAddr is Inet4Address) {
-                try { remoteSock.bind(InetSocketAddress(0)) } catch (_: Throwable) {}
-            }
-            try { protectSocket?.invoke(remoteSock) } catch (_: Throwable) {}
-            AlanVpnService.protectRawSocket(remoteSock)
-            remoteSock.tcpNoDelay = true
-            remoteSock.keepAlive = true
-            try {
-                remoteSock.receiveBufferSize = RX_SOCK_BUF
-                remoteSock.sendBufferSize = TX_ASYMMETRIC_BUF
-            } catch (_: Throwable) {}
-
-            val t0 = System.nanoTime()
-            remoteSock.connect(InetSocketAddress(targetAddr, effectivePort), CONNECT_TIMEOUT_MS)
-            val tcpMs = ((System.nanoTime() - t0) / 1_000_000L).toInt().coerceAtLeast(1)
-
             if (socks5DynamicMode) {
                 val cOut = clientSock.getOutputStream()
                 cOut.write(byteArrayOf(0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0))
                 cOut.flush()
             }
 
-            AlanVpnService.protectRawSocket(remoteSock)
-
-            if (!cfg.rawPassthrough && cfg.vector.coalesceFlight2) {
-                clientPfd = try { ParcelFileDescriptor.fromSocket(clientSock) } catch (_: Throwable) { null }
-            }
-            if (!cfg.rawPassthrough) {
-                remotePfd = try { ParcelFileDescriptor.fromSocket(remoteSock) } catch (_: Throwable) { null }
-                try {
-                    remotePfd?.fileDescriptor?.let { fdesc ->
-                        Os.setsockoptInt(fdesc, OsConstants.IPPROTO_TCP, TCP_MAXSEG_OPT, TCP_MAXSEG_VALUE)
-                    }
-                } catch (_: Throwable) {}
-            }
-            val clientFd = clientPfd?.fd ?: -1
-            val remoteFd = remotePfd?.fd ?: -1
-            if (remoteFd >= 0) {
-                AlanNativeSocket.tuneTcpSocket(remoteFd, TX_ASYMMETRIC_BUF)
-            }
-
-            val remoteOut = remoteSock.getOutputStream()
+            var activeVec = cfg.vector
             var sessionTxBytes = 0L
+            var pendingServerReply: ByteArray? = null
+            var pendingServerReplyLen = 0
+            var activePathKey = "$effectiveHost:$effectivePort:${activeVec.vectorId}"
 
             if (!cfg.rawPassthrough) {
+                // Read ClientHello / initial flight BEFORE selecting or racing remote socket
+                // so a DPI RST or blackhole can be transparently retried on alternate paths!
                 val firstData = readExactInitialFlight(clientSock, timeoutMs = HANDSHAKE_READ_TIMEOUT_MS)
                 if (firstData.isEmpty()) return
 
@@ -664,63 +1107,158 @@ class FullDuplexMutatorBridge(
                         startsWithAscii(firstData, "DELETE ")
                     )
 
-                val sentBytes = when {
-                    isTlsHello -> {
-                        val (sent, trace) = TlsByteMutator.transmitClientHello(
-                            sock = remoteSock,
-                            out = remoteOut,
-                            nativeFd = remoteFd,
-                            chRecord = firstData,
-                            vector = cfg.vector,
-                            customStride = cfg.customStride,
-                            jitterBytes = cfg.jitterBytes
-                        )
-                        if (verboseSessionLogs || sid <= 3) {
-                            onLog?.invoke("[S#%04d] %s:%d TCP=%dms | %s: %s".format(sid, targetAddr.hostAddress, effectivePort, tcpMs, cfg.vector.vectorId, trace))
+                if (isTlsHello) {
+                    val shouldRaceImmediately = needsRace.get() || sid <= 2
+                    var handshakeDone = false
+
+                    // Fast Path 1: Borrow Zero-Latency Warm Socket when route is healthy
+                    if (!shouldRaceImmediately && !socks5DynamicMode) {
+                        val warm = borrowWarmSocket(cfg.routeSignature)
+                        if (warm != null) {
+                            val wSock = warm.socket
+                            val wPathKey = "${warm.address.hostAddress}:${warm.port}:${cfg.vector.vectorId}"
+                            var wPfd: ParcelFileDescriptor? = null
+                            try {
+                                wPfd = attachNativeOptions(wSock, false)
+                                val (sent, trace) = TlsByteMutator.transmitClientHello(
+                                    sock = wSock,
+                                    out = wSock.getOutputStream(),
+                                    nativeFd = wPfd?.fd ?: -1,
+                                    chRecord = firstData,
+                                    vector = cfg.vector,
+                                    customStride = cfg.customStride,
+                                    jitterBytes = cfg.jitterBytes
+                                )
+                                wSock.soTimeout = computeAdaptiveFirstByteTimeoutMs()
+                                val repBuf = ByteArray(16384)
+                                val rLen = wSock.getInputStream().read(repBuf)
+                                if (rLen > 0) {
+                                    wSock.soTimeout = 0
+                                    remoteSock = wSock
+                                    remotePfd = wPfd
+                                    activePathKey = wPathKey
+                                    pendingServerReply = repBuf.copyOf(rLen)
+                                    pendingServerReplyLen = rLen
+                                    txBytesTotal.addAndGet(sent.toLong())
+                                    sessionTxBytes += sent.toLong()
+                                    recordRttSuccess(warm.tcpMs, wPathKey)
+                                    handshakeDone = true
+                                    if (verboseSessionLogs || sid <= 3) {
+                                        onLog?.invoke("[S#%04d] WARM %s:%d TCP=%dms | %s: %s".format(sid, warm.address.hostAddress, warm.port, warm.tcpMs, cfg.vector.vectorId, trace))
+                                    }
+                                } else {
+                                    markPathDead(wPathKey, "WARM_EOF_RST")
+                                    try { wPfd?.close() } catch (_: Throwable) {}
+                                    try { wSock.close() } catch (_: Throwable) {}
+                                }
+                            } catch (t: Throwable) {
+                                markPathDead(wPathKey, "WARM_${t.javaClass.simpleName}")
+                                try { wPfd?.close() } catch (_: Throwable) {}
+                                try { wSock.close() } catch (_: Throwable) {}
+                            }
                         }
-                        sent
                     }
-                    isHttpReq -> {
+
+                    // Fast Path 2: Multi-Path Racing (First connect, empty warm pool, or instant transparent recovery after DPI RST!)
+                    if (!handshakeDone) {
+                        val raceCands = buildRaceCandidates(effectiveHost, effectivePort, cfg)
+                        val win = raceTlsHandshake(raceCands, firstData, cfg) ?: return
+                        remoteSock = win.socket
+                        remotePfd = win.pfd
+                        activeVec = win.candidate.vector
+                        activePathKey = win.candidate.pathKey
+                        pendingServerReply = win.firstReply
+                        pendingServerReplyLen = win.firstReplyLen
+                        txBytesTotal.addAndGet(win.sentBytes.toLong())
+                        sessionTxBytes += win.sentBytes.toLong()
+                        if (verboseSessionLogs || sid <= 4) {
+                            onLog?.invoke("[S#%04d] RACE-WIN %s:%d TCP=%dms | %s: %s".format(sid, win.candidate.address.hostAddress, win.candidate.port, win.tcpMs, activeVec.vectorId, win.trace))
+                        }
+                        if (!socks5DynamicMode) scheduleWarmPoolReplenish()
+                    }
+                } else {
+                    // Plain HTTP or non-TLS initial flight: use Warm Socket or Fast TCP Race
+                    val warm = if (!socks5DynamicMode) borrowWarmSocket(cfg.routeSignature) else null
+                    val (opened, tcpMs, usedAddr) = if (warm != null) {
+                        Triple(warm.socket, warm.tcpMs, warm.address)
+                    } else {
+                        val cands = buildRaceCandidates(effectiveHost, effectivePort, cfg)
+                        val raced = raceTcpConnect(cands) ?: return
+                        Triple(raced.first, raced.third, raced.second.address)
+                    }
+                    remoteSock = opened
+                    remotePfd = attachNativeOptions(opened, false)
+                    activePathKey = "${usedAddr.hostAddress}:$effectivePort:${cfg.vector.vectorId}"
+                    val remoteOut = opened.getOutputStream()
+                    val sentBytes = if (isHttpReq) {
                         val (sent, trace) = TlsByteMutator.transmitPlainHttp(
-                            sock = remoteSock,
+                            sock = opened,
                             out = remoteOut,
-                            nativeFd = remoteFd,
+                            nativeFd = remotePfd?.fd ?: -1,
                             httpPayload = firstData,
                             vector = cfg.vector,
                             customStride = cfg.customStride,
                             jitterBytes = cfg.jitterBytes
                         )
                         if (verboseSessionLogs || sid <= 3) {
-                            onLog?.invoke("[S#%04d] %s:%d TCP=%dms | %s: %s".format(sid, targetAddr.hostAddress, effectivePort, tcpMs, cfg.vector.vectorId, trace))
+                            onLog?.invoke("[S#%04d] %s:%d TCP=%dms | %s: %s".format(sid, usedAddr.hostAddress, effectivePort, tcpMs, cfg.vector.vectorId, trace))
                         }
                         sent
-                    }
-                    else -> {
+                    } else {
                         remoteOut.write(firstData)
                         remoteOut.flush()
                         firstData.size
                     }
+                    txBytesTotal.addAndGet(sentBytes.toLong())
+                    sessionTxBytes += sentBytes.toLong()
                 }
-                txBytesTotal.addAndGet(sentBytes.toLong())
-                sessionTxBytes += sentBytes.toLong()
+            } else {
+                // Raw passthrough: Warm Pool or Fast TCP Race
+                val warm = if (!socks5DynamicMode) borrowWarmSocket(cfg.routeSignature) else null
+                val opened = if (warm != null) {
+                    activePathKey = "${warm.address.hostAddress}:${warm.port}:DIRECT"
+                    warm.socket
+                } else {
+                    val cands = buildRaceCandidates(effectiveHost, effectivePort, cfg)
+                    val raced = raceTcpConnect(cands) ?: return
+                    activePathKey = raced.second.pathKey
+                    raced.first
+                }
+                remoteSock = opened
             }
 
-            // Release duplicated ParcelFileDescriptors immediately when no longer needed
-            if (cfg.rawPassthrough || (!cfg.vector.uplinkOobShield && !cfg.vector.coalesceFlight2)) {
+            val rSock = remoteSock ?: return
+            liveSockets[rSock] = nowMs
+
+            if (!cfg.rawPassthrough && activeVec.coalesceFlight2) {
+                clientPfd = try { ParcelFileDescriptor.fromSocket(clientSock) } catch (_: Throwable) { null }
+            }
+            if (cfg.rawPassthrough || (!activeVec.uplinkOobShield && !activeVec.coalesceFlight2)) {
                 try { clientPfd?.close() } catch (_: Throwable) {}
                 clientPfd = null
                 try { remotePfd?.close() } catch (_: Throwable) {}
                 remotePfd = null
             }
 
-            remoteSock.soTimeout = 0
+            val clientFd = clientPfd?.fd ?: -1
+            val remoteFd = remotePfd?.fd ?: -1
+            val remoteOut = rSock.getOutputStream()
+
+            // Forward already-received ServerHello immediately to client before starting downlink loop
+            if (pendingServerReply != null && pendingServerReplyLen > 0) {
+                clientSock.getOutputStream().write(pendingServerReply, 0, pendingServerReplyLen)
+                clientSock.getOutputStream().flush()
+                rxBytesTotal.addAndGet(pendingServerReplyLen.toLong())
+            }
+
+            rSock.soTimeout = 0
             clientSock.soTimeout = 0
 
             val downLatch = CountDownLatch(1)
             ioPool.execute {
                 val buf = borrowBuffer()
                 try {
-                    val rIn = remoteSock.getInputStream()
+                    val rIn = rSock.getInputStream()
                     val cOut = clientSock.getOutputStream()
                     while (running.get()) {
                         val n = rIn.read(buf)
@@ -728,7 +1266,12 @@ class FullDuplexMutatorBridge(
                         cOut.write(buf, 0, n)
                         rxBytesTotal.addAndGet(n.toLong())
                     }
-                } catch (_: Throwable) {
+                } catch (t: Throwable) {
+                    // Instant RST detection mid-stream -> flag next connection to race!
+                    val msg = t.message.orEmpty()
+                    if (msg.contains("reset", ignoreCase = true) || msg.contains("ECONNRESET", ignoreCase = true)) {
+                        markPathDead(activePathKey, "STREAM_RST")
+                    }
                 } finally {
                     recycleBuffer(buf)
                     try { clientSock.shutdownOutput() } catch (_: Throwable) {}
@@ -753,7 +1296,7 @@ class FullDuplexMutatorBridge(
                     var dataArr = upBuf
                     var dataLen = n
 
-                    if (!cfg.rawPassthrough && flightNum == 2 && cfg.vector.coalesceFlight2 && n <= 180 && clientPfd != null) {
+                    if (!cfg.rawPassthrough && flightNum == 2 && activeVec.coalesceFlight2 && n <= 180 && clientPfd != null) {
                         if (AlanNativeSocket.waitReadable(clientFd, 18)) {
                             val extraBuf = ByteArray(STREAM_CHUNK_SIZE)
                             val extraN = try { cIn.read(extraBuf) } catch (_: Throwable) { -1 }
@@ -769,23 +1312,22 @@ class FullDuplexMutatorBridge(
                         clientPfd = null
                     }
 
-                    val vec = cfg.vector
                     val isAsymMultiFlight = !cfg.rawPassthrough &&
-                        flightNum <= vec.fragFlights &&
-                        (vec.hybridMode == "multiflight_asymmetric_0x17" || vec.hybridMode == "anti_16kb_flow_stall")
+                        flightNum <= activeVec.fragFlights &&
+                        (activeVec.hybridMode == "multiflight_asymmetric_0x17" || activeVec.hybridMode == "anti_16kb_flow_stall")
 
                     val isMultiFrag = !cfg.rawPassthrough &&
-                        vec.family == "FRAGMENT" &&
-                        vec.fragFlights > 1 &&
-                        flightNum <= vec.fragFlights &&
-                        vec.fragSliceMax > 0
+                        activeVec.family == "FRAGMENT" &&
+                        activeVec.fragFlights > 1 &&
+                        flightNum <= activeVec.fragFlights &&
+                        activeVec.fragSliceMax > 0
 
                     val useShield = !cfg.rawPassthrough &&
-                        ((vec.uplinkOobShield && !oobShieldDone) || (vec.uplinkMssClamp > 0 && vec.hybridMode == "none")) &&
+                        ((activeVec.uplinkOobShield && !oobShieldDone) || (activeVec.uplinkMssClamp > 0 && activeVec.hybridMode == "none")) &&
                         uplinkAppBytes < UPLINK_SHIELD_WINDOW_BYTES
 
                     when {
-                        cfg.rawPassthrough || vec.family == "DIRECT" -> {
+                        cfg.rawPassthrough || activeVec.family == "DIRECT" -> {
                             remoteOut.write(dataArr, 0, dataLen)
                             txBytesTotal.addAndGet(dataLen.toLong())
                             uplinkAppBytes += dataLen
@@ -807,25 +1349,25 @@ class FullDuplexMutatorBridge(
                                 out = remoteOut,
                                 payload = dataArr,
                                 payloadLen = dataLen,
-                                minLen = vec.fragSliceMin,
-                                maxLen = vec.fragSliceMax,
-                                minDelayMs = vec.fragDelayMinMs,
-                                maxDelayMs = vec.fragDelayMaxMs
+                                minLen = activeVec.fragSliceMin,
+                                maxLen = activeVec.fragSliceMax,
+                                minDelayMs = activeVec.fragDelayMinMs,
+                                maxDelayMs = activeVec.fragDelayMaxMs
                             )
                             txBytesTotal.addAndGet(sentFrag.toLong())
                             uplinkAppBytes += dataLen
                         }
                         useShield -> {
-                            val wantOob = vec.uplinkOobShield && !oobShieldDone && (dataArr[0].toInt() and 0xFF) == 0x17
+                            val wantOob = activeVec.uplinkOobShield && !oobShieldDone && (dataArr[0].toInt() and 0xFF) == 0x17
                             if (wantOob) oobShieldDone = true
                             val sentSh = TlsByteMutator.transmitUplinkShieldFrame(
-                                sock = remoteSock,
+                                sock = rSock,
                                 out = remoteOut,
                                 nativeFd = if (remotePfd != null) remoteFd else -1,
                                 payload = dataArr,
                                 payloadLen = dataLen,
                                 injectOob = wantOob,
-                                mssClamp = vec.uplinkMssClamp
+                                mssClamp = activeVec.uplinkMssClamp
                             )
                             if (oobShieldDone && remotePfd != null) {
                                 try { remotePfd?.close() } catch (_: Throwable) {}
@@ -836,11 +1378,11 @@ class FullDuplexMutatorBridge(
                         }
                         else -> {
                             fastpathUnlocked = transmitUplinkStream(
-                                remoteSock = remoteSock,
+                                remoteSock = rSock,
                                 remoteOut = remoteOut,
                                 dataArr = dataArr,
                                 dataLen = dataLen,
-                                vec = vec,
+                                vec = activeVec,
                                 flightNum = flightNum,
                                 sessionTxBytes = sessionTxBytes,
                                 stride = cfg.customStride,
@@ -851,10 +1393,14 @@ class FullDuplexMutatorBridge(
                         }
                     }
                 }
-            } catch (_: Throwable) {
+            } catch (t: Throwable) {
+                val msg = t.message.orEmpty()
+                if (msg.contains("reset", ignoreCase = true) || msg.contains("Broken pipe", ignoreCase = true)) {
+                    markPathDead(activePathKey, "UPLINK_RST")
+                }
             } finally {
                 recycleBuffer(upBuf)
-                try { remoteSock.shutdownOutput() } catch (_: Throwable) {}
+                try { rSock.shutdownOutput() } catch (_: Throwable) {}
             }
 
             try {
@@ -864,11 +1410,11 @@ class FullDuplexMutatorBridge(
         } catch (_: Throwable) {
         } finally {
             liveSockets.remove(clientSock)
-            liveSockets.remove(remoteSock)
+            remoteSock?.let { liveSockets.remove(it) }
             try { clientPfd?.close() } catch (_: Throwable) {}
             try { remotePfd?.close() } catch (_: Throwable) {}
             try { clientSock.close() } catch (_: Throwable) {}
-            try { remoteSock.close() } catch (_: Throwable) {}
+            try { remoteSock?.close() } catch (_: Throwable) {}
         }
     }
 

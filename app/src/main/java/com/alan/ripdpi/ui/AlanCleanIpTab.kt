@@ -31,6 +31,11 @@ import androidx.compose.material.icons.outlined.Edit
 import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Surface
+import android.net.Uri
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.material.icons.outlined.UploadFile
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
@@ -63,6 +68,17 @@ fun CleanIpScannerScreen(
     dohServers: List<DohServerUiItem> = emptyList(),
     dohScanState: DohScanUiState = DohScanUiState(),
     onStartScan: (sourceMode: String, customRanges: String, port: Int, maxResults: Int) -> Unit,
+    onStartUniversalScan: (
+        platform: String,
+        sourceMode: String,
+        customTargets: String,
+        portsCsv: String,
+        customSni: String,
+        maxResults: Int
+    ) -> Unit = { _, src, cust, pCsv, _, maxR ->
+        val p0 = pCsv.split(",", " ").mapNotNull { it.trim().toIntOrNull() }.firstOrNull() ?: 443
+        onStartScan(src, cust, p0, maxR)
+    },
     onStopScan: () -> Unit,
     onRefreshGithubSubnets: () -> Unit,
     onUpdateSubnetsUrl: (String) -> Unit,
@@ -86,7 +102,11 @@ fun CleanIpScannerScreen(
     var customDohInput by rememberSaveable { mutableStateOf("") }
     var showAddDohModal by remember { mutableStateOf(false) }
 
+    var selectedPlatform by rememberSaveable { mutableStateOf("cloudflare") }
     var sourceMode by rememberSaveable { mutableStateOf("github") }
+    var portsCsvText by rememberSaveable { mutableStateOf("443") }
+    var customSniText by rememberSaveable { mutableStateOf("") }
+    var importedFileLabel by remember { mutableStateOf("") }
     var customRangesText by rememberSaveable {
         mutableStateOf("104.16.0.0/20\n172.64.0.0/20\n188.114.96.0/22")
     }
@@ -120,7 +140,7 @@ fun CleanIpScannerScreen(
                 .padding(5.dp)
         ) {
             listOf(
-                "CLEAN_IP" to "رادار IP تمیز کلادفلر",
+                "CLEAN_IP" to "اسکنر جامع IP",
                 "DOH_VEIL" to "اسکنر و تنظیم DoH (DNSveil)"
             ).forEach { (tabKey, tabTitle) ->
                 val sel = activeSubTab == tabKey
@@ -367,367 +387,477 @@ fun CleanIpScannerScreen(
                 }
             }
         } else {
-            // Segmented Inset Control: فایل گیت‌هاب / ساب‌نت پیش‌فرض / رنج دلخواه
+            val ipFileLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
+                if (uri != null) {
+                    try {
+                        val content = context.contentResolver.openInputStream(uri)?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
+                        if (content.isNotBlank()) {
+                            customRangesText = content.trim()
+                            sourceMode = "file"
+                            importedFileLabel = "فایل بارگذاری شد (${content.lines().count { it.isNotBlank() }} خط)"
+                            feedback = importedFileLabel
+                        } else {
+                            feedback = "فایل انتخابی خالی است."
+                        }
+                    } catch (t: Throwable) {
+                        feedback = "خطا در خواندن فایل: ${t.javaClass.simpleName}"
+                    }
+                }
+            }
+
+            // Platform Presets Bar (Cloudflare, Railway/Fastly, Gcore, AWS CloudFront, Arvan, All, Custom)
+            val platformChips = remember {
+                listOf(
+                    "cloudflare" to "Cloudflare",
+                    "railway" to "Railway / Fastly",
+                    "gcore" to "Gcore",
+                    "cloudfront" to "CloudFront",
+                    "arvan" to "ArvanCloud",
+                    "all" to "همه CDNها",
+                    "custom" to "دلخواه / تک IP"
+                )
+            }
+
             Row(
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                 modifier = Modifier
                     .fillMaxWidth()
-                    .alanNeuInset(cornerRadius = 15.dp)
-                    .padding(5.dp)
+                    .horizontalScroll(rememberScrollState())
             ) {
-                listOf(
-                    "github" to "فایل گیت‌هاب",
-                    "default" to "ساب‌نت پیش‌فرض",
-                    "custom" to "رنج دلخواه"
-                ).forEach { (key, title) ->
-                    val sel = sourceMode == key
+                platformChips.forEach { (platKey, platLabel) ->
+                    val sel = selectedPlatform == platKey
                     Box(
                         contentAlignment = Alignment.Center,
                         modifier = Modifier
-                            .weight(1f)
-                            .height(36.dp)
+                            .height(33.dp)
                             .then(
-                                if (sel) {
-                                    Modifier.alanGlassCard(highlighted = true, cornerRadius = 11.dp)
-                                } else {
-                                    Modifier.clip(RoundedCornerShape(11.dp))
-                                }
+                                if (sel) Modifier.alanInteractiveLiquidGlass(
+                                    highlighted = true,
+                                    cornerRadius = 11.dp,
+                                    accentBorderColor = p.accentGold
+                                ) {
+                                    selectedPlatform = platKey
+                                    if (platKey == "custom") sourceMode = "custom"
+                                } else Modifier
+                                    .alanGlassCard(cornerRadius = 11.dp)
+                                    .alanSpringClickable {
+                                        selectedPlatform = platKey
+                                        if (platKey == "custom") {
+                                            sourceMode = "custom"
+                                        } else if (sourceMode == "github" && platKey != "cloudflare") {
+                                            sourceMode = "default"
+                                        }
+                                    }
                             )
-                            .clickable { sourceMode = key }
+                            .padding(horizontal = 11.dp)
                     ) {
                         Text(
-                            text = title,
+                            text = platLabel,
                             color = if (sel) p.accentGold else p.textSecondary,
                             fontWeight = if (sel) FontWeight.ExtraBold else FontWeight.SemiBold,
-                            fontSize = 11.5.sp
+                            fontSize = 10.5.sp
                         )
                     }
                 }
             }
 
+            // Universal Scanner Control Panel (Tactile Neumorphism shell)
             Column(
-                verticalArrangement = Arrangement.spacedBy(10.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
                 modifier = Modifier
                     .fillMaxWidth()
                     .alanGlassCard(cornerRadius = 18.dp)
-                    .padding(14.dp)
+                    .padding(12.dp)
             ) {
-                when (sourceMode) {
-                    "github" -> {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    text = "فایل ساب‌نت گیت‌هاب (${cleanIpState.loadedSubnetsCount} رنج فعال)",
-                                    color = p.textPrimary,
-                                    fontWeight = FontWeight.Bold,
-                                    fontSize = 12.sp
+                // Source Mode Selector: Preset/GitHub | Inline Targets | Import .txt/.csv File
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .alanNeuInset(cornerRadius = 12.dp)
+                        .padding(4.dp)
+                ) {
+                    val presetKey = if (selectedPlatform == "cloudflare") "github" else "default"
+                    val presetTitle = if (selectedPlatform == "cloudflare") "گیت‌هاب / رنج CF" else "رنج پلتفرم"
+                    listOf(
+                        presetKey to presetTitle,
+                        "custom" to "ورود مستقیم",
+                        "file" to "ورود از فایل"
+                    ).forEach { (key, title) ->
+                        val isSel = sourceMode == key || (key == "github" && sourceMode == "default" && selectedPlatform == "cloudflare")
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(32.dp)
+                                .then(
+                                    if (isSel) Modifier.alanLiquidGlass(highlighted = true, cornerRadius = 9.dp)
+                                    else Modifier.clip(RoundedCornerShape(9.dp))
                                 )
-                                LtrContent {
-                                    Text(
-                                        text = settings.subnetsRepoUrl,
-                                        color = p.textMuted,
-                                        fontSize = 9.5.sp,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
-                                }
-                            }
-                            Spacer(Modifier.width(8.dp))
-                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                AlanNeuIconButton(
-                                    icon = Icons.Outlined.Edit,
-                                    tint = p.textSecondary,
-                                    size = 34.dp,
-                                    isPressed = editingRepoUrl,
-                                    onClick = { editingRepoUrl = !editingRepoUrl }
-                                )
-                                Box(
-                                    contentAlignment = Alignment.Center,
-                                    modifier = Modifier
-                                        .height(34.dp)
-                                        .alanGlassCard(cornerRadius = 10.dp)
-                                        .clickable { onRefreshGithubSubnets() }
-                                        .padding(horizontal = 10.dp)
-                                ) {
-                                    Row(verticalAlignment = Alignment.CenterVertically) {
-                                        Icon(Icons.Outlined.Refresh, null, tint = p.accentGold, modifier = Modifier.size(15.dp))
-                                        Spacer(Modifier.width(4.dp))
-                                        Text("بروزرسانی", color = p.textPrimary, fontWeight = FontWeight.Bold, fontSize = 11.sp)
+                                .clickable {
+                                    if (key == "file") {
+                                        ipFileLauncher.launch(arrayOf("text/*", "application/octet-stream", "*/*"))
+                                    } else {
+                                        sourceMode = key
                                     }
                                 }
-                            }
+                        ) {
+                            Text(
+                                text = title,
+                                color = if (isSel) p.accentGold else p.textSecondary,
+                                fontWeight = if (isSel) FontWeight.ExtraBold else FontWeight.SemiBold,
+                                fontSize = 10.5.sp,
+                                maxLines = 1
+                            )
                         }
+                    }
+                }
 
-                        if (editingRepoUrl) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                modifier = Modifier.fillMaxWidth()
-                            ) {
-                                AlanSheetTextField(
-                                    label = "لینک فایل ساب‌نت گیت‌هاب",
-                                    value = repoUrlDraft,
-                                    onValueChange = { repoUrlDraft = it },
-                                    ltr = true,
-                                    modifier = Modifier.weight(1f)
-                                )
-                                Box(
-                                    contentAlignment = Alignment.Center,
-                                    modifier = Modifier
-                                        .height(48.dp)
-                                        .clip(RoundedCornerShape(12.dp))
-                                        .background(p.accentGold)
-                                        .clickable {
-                                            if (repoUrlDraft.isNotBlank()) {
-                                                onUpdateSubnetsUrl(repoUrlDraft.trim())
-                                                editingRepoUrl = false
-                                                feedback = "لینک فایل ساب‌نت ذخیره شد."
-                                            }
-                                        }
-                                        .padding(horizontal = 14.dp)
-                                ) {
-                                    Text("ثبت", color = p.onAccent, fontWeight = FontWeight.ExtraBold, fontSize = 12.sp)
-                                }
+                // GitHub Subnet Sync Row (when Cloudflare + GitHub mode)
+                if (selectedPlatform == "cloudflare" && (sourceMode == "github" || sourceMode == "default")) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(
+                            text = "رنج‌های آماده: ${cleanIpState.loadedSubnetsCount} ساب‌نت",
+                            color = p.textSecondary,
+                            fontSize = 10.5.sp,
+                            modifier = Modifier.weight(1f)
+                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            AlanNeuIconButton(Icons.Outlined.Edit, p.textSecondary, 32.dp) {
+                                editingRepoUrl = !editingRepoUrl
+                            }
+                            AlanNeuIconButton(Icons.Outlined.Refresh, p.emerald, 32.dp) {
+                                onRefreshGithubSubnets()
+                                feedback = "در حال بروزرسانی ساب‌نت‌ها از گیت‌هاب..."
                             }
                         }
                     }
-                    "custom" -> {
-                        AlanSheetTextField(
-                            label = "رنج‌های CIDR یا بازه IP (هر خط یک رنج)",
-                            value = customRangesText,
-                            onValueChange = { customRangesText = it },
-                            ltr = true,
-                            singleLine = false
-                        )
+                    if (editingRepoUrl) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            AlanSheetTextField(
+                                label = "لینک فایل subnets.txt گیت‌هاب",
+                                value = repoUrlDraft,
+                                onValueChange = { repoUrlDraft = it },
+                                ltr = true,
+                                modifier = Modifier.weight(1f)
+                            )
+                            Box(
+                                contentAlignment = Alignment.Center,
+                                modifier = Modifier
+                                    .height(44.dp)
+                                    .alanInteractiveLiquidGlass(highlighted = true, cornerRadius = 11.dp) {
+                                        onUpdateSubnetsUrl(repoUrlDraft.trim())
+                                        editingRepoUrl = false
+                                        feedback = "لینک ساب‌نت ذخیره شد."
+                                    }
+                                    .padding(horizontal = 12.dp)
+                            ) {
+                                Text("ثبت", color = p.accentGold, fontWeight = FontWeight.ExtraBold, fontSize = 11.sp)
+                            }
+                        }
                     }
-                    else -> {
+                }
+
+                // Inline / File Input Editor (Single IP, IP:Port, CIDR, Range start-end, Domain)
+                if (sourceMode == "custom" || sourceMode == "file" || selectedPlatform == "custom") {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
                         Text(
-                            text = "استفاده از ۲۲ ساب‌نت منتخب کلادفلر برای اپراتورهای همراه و ثابت",
-                            color = p.textSecondary,
-                            fontSize = 11.5.sp
+                            text = importedFileLabel.ifBlank { "تک IP، IP:Port، CIDR، رنج (a-b) یا دامنه:" },
+                            color = p.emerald,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 10.2.sp,
+                            modifier = Modifier.weight(1f)
+                        )
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            modifier = Modifier
+                                .alanGlassCard(cornerRadius = 9.dp)
+                                .alanSpringClickable {
+                                    ipFileLauncher.launch(arrayOf("text/*", "application/octet-stream", "*/*"))
+                                }
+                                .padding(horizontal = 9.dp, vertical = 5.dp)
+                        ) {
+                            Icon(Icons.Outlined.UploadFile, null, tint = p.accentGold, modifier = Modifier.size(14.dp))
+                            Text("فایل .txt", color = p.accentGold, fontWeight = FontWeight.ExtraBold, fontSize = 10.sp)
+                        }
+                    }
+                    AlanSheetTextField(
+                        label = "مثال: 66.33.22.11:443 یا 151.101.0.0/20 یا app.up.railway.app",
+                        value = customRangesText,
+                        onValueChange = { customRangesText = it },
+                        ltr = true,
+                        singleLine = false
+                    )
+                }
+
+                // Multi-Port Input + Quick Port Presets + Max Hits
+                Row(horizontalArrangement = Arrangement.spacedBy(7.dp), modifier = Modifier.fillMaxWidth()) {
+                    AlanSheetTextField(
+                        label = "پورت‌ها (مثلاً 443,8443,2053)",
+                        value = portsCsvText,
+                        onValueChange = { portsCsvText = it },
+                        ltr = true,
+                        modifier = Modifier.weight(1.45f)
+                    )
+                    AlanSheetTextField(
+                        label = "تعداد خروجی",
+                        value = maxHitsText,
+                        onValueChange = { maxHitsText = it.filter { ch -> ch.isDigit() }.take(2) },
+                        ltr = true,
+                        modifier = Modifier.weight(0.65f)
+                    )
+                }
+
+                // Quick Port Preset Chips
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState())
+                ) {
+                    listOf(
+                        "443" to "443",
+                        "443,8443,2053" to "TLS سریع",
+                        "443,2053,2083,2087,2096,8443" to "همه TLS",
+                        "80,8080,8880,2052,2082,2086" to "پورت HTTP",
+                        "443,80,8443,2096" to "ترکیبی"
+                    ).forEach { (pVal, pLabel) ->
+                        val activeP = portsCsvText.trim() == pVal
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier
+                                .height(26.dp)
+                                .then(if (activeP) Modifier.alanNeuInset(cornerRadius = 8.dp, accented = true) else Modifier.alanGlassCard(cornerRadius = 8.dp))
+                                .clickable { portsCsvText = pVal }
+                                .padding(horizontal = 8.dp)
+                        ) {
+                            Text(
+                                text = pLabel,
+                                color = if (activeP) p.emerald else p.textMuted,
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 9.5.sp
+                            )
+                        }
+                    }
+                }
+
+                // Optional Custom SNI / Host Probe Field (useful for Railway / Custom Domains / CDN!)
+                AlanSheetTextField(
+                    label = "SNI / Host تست (اختیاری — خالی = خودکار بر اساس پلتفرم)",
+                    value = customSniText,
+                    onValueChange = { customSniText = it },
+                    ltr = true
+                )
+
+                if (cleanIpState.isRunning) {
+                    Box(modifier = Modifier.fillMaxWidth().height(5.dp).alanNeuInset(cornerRadius = 3.dp)) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth(animPct)
+                                .height(5.dp)
+                                .clip(RoundedCornerShape(3.dp))
+                                .background(p.accentGold)
                         )
                     }
                 }
 
+                // Start/Stop Scan + Batch Apply Row
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     modifier = Modifier.fillMaxWidth()
                 ) {
-                    AlanSheetTextField(
-                        label = "پورت (443/8443)",
-                        value = portText,
-                        onValueChange = { portText = it.filter(Char::isDigit) },
-                        ltr = true,
-                        numeric = true,
-                        modifier = Modifier.weight(1f)
-                    )
-                    AlanSheetTextField(
-                        label = "تعداد هدف",
-                        value = maxHitsText,
-                        onValueChange = { maxHitsText = it.filter(Char::isDigit) },
-                        ltr = true,
-                        numeric = true,
-                        modifier = Modifier.weight(0.95f)
-                    )
                     Box(
                         contentAlignment = Alignment.Center,
                         modifier = Modifier
-                            .height(48.dp)
-                            .clip(RoundedCornerShape(12.dp))
-                            .background(if (cleanIpState.isRunning) p.danger else p.accentGold)
-                            .clickable {
-                                if (cleanIpState.isRunning) {
-                                    onStopScan()
-                                } else {
+                            .weight(1.2f)
+                            .height(40.dp)
+                            .then(
+                                if (cleanIpState.isRunning) Modifier
+                                    .alanNeuInset(cornerRadius = 12.dp, accented = true)
+                                    .alanSpringClickable { onStopScan() }
+                                else Modifier.alanInteractiveLiquidGlass(
+                                    highlighted = true,
+                                    cornerRadius = 12.dp,
+                                    accentBorderColor = p.accentGold
+                                ) {
                                     checkedIps.clear()
-                                    onStartScan(
+                                    val maxR = maxHitsText.toIntOrNull()?.coerceIn(5, 60) ?: 25
+                                    onStartUniversalScan(
+                                        selectedPlatform,
                                         sourceMode,
                                         customRangesText,
-                                        portText.toIntOrNull()?.coerceIn(1, 65535) ?: 443,
-                                        maxHitsText.toIntOrNull()?.coerceIn(5, 50) ?: 20
+                                        portsCsvText,
+                                        customSniText,
+                                        maxR
                                     )
                                 }
-                            }
-                            .padding(horizontal = 16.dp)
+                            )
                     ) {
-                        Text(
-                            text = if (cleanIpState.isRunning) "توقف" else "شروع اسکن",
-                            color = if (cleanIpState.isRunning) Color.White else p.onAccent,
-                            fontWeight = FontWeight.ExtraBold,
-                            fontSize = 12.5.sp
-                        )
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                            Icon(
+                                imageVector = if (cleanIpState.isRunning) Icons.Outlined.Close else Icons.Outlined.Bolt,
+                                contentDescription = null,
+                                tint = if (cleanIpState.isRunning) p.danger else p.accentGold,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Text(
+                                text = if (cleanIpState.isRunning) "توقف اسکن" else "شروع اسکن جامع",
+                                color = if (cleanIpState.isRunning) p.danger else p.accentGold,
+                                fontWeight = FontWeight.ExtraBold,
+                                fontSize = 11.8.sp
+                            )
+                        }
                     }
-                }
 
-                if (cleanIpState.isRunning) {
-                    Box(modifier = Modifier.fillMaxWidth().height(6.dp).alanNeuInset(cornerRadius = 3.dp)) {
-                        Box(modifier = Modifier.fillMaxWidth(animPct).height(6.dp).clip(RoundedCornerShape(3.dp)).background(p.accentGold))
+                    if (cleanIpHits.isNotEmpty()) {
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(40.dp)
+                                .alanGlassCard(cornerRadius = 12.dp)
+                                .alanSpringClickable {
+                                    singleQuickIp = null
+                                    showApplyModal = true
+                                }
+                        ) {
+                            Text(
+                                text = if (checkedIps.isEmpty()) "اعمال / کلون (${cleanIpHits.size})" else "اعمال انتخابی (${checkedIps.size})",
+                                color = p.emerald,
+                                fontWeight = FontWeight.ExtraBold,
+                                fontSize = 11.sp,
+                                maxLines = 1
+                            )
+                        }
                     }
                 }
 
                 Text(
                     text = feedback.ifBlank { cleanIpState.summary },
-                    color = if (feedback.isNotBlank()) p.emerald else p.textSecondary,
-                    fontSize = 11.sp,
-                    maxLines = 1,
+                    color = if (cleanIpHits.isNotEmpty()) p.emerald else p.textSecondary,
+                    fontSize = 10.5.sp,
+                    maxLines = 2,
                     overflow = TextOverflow.Ellipsis
                 )
             }
 
-            if (cleanIpHits.isNotEmpty()) {
-                Row(
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Box(
-                        contentAlignment = Alignment.Center,
-                        modifier = Modifier
-                            .weight(1f)
-                            .height(40.dp)
-                            .alanGlassCard(cornerRadius = 12.dp)
-                            .clickable {
-                                val targetList = if (checkedIps.isNotEmpty()) checkedIps.toList() else cleanIpHits.map { it.ip }
-                                copyPlainTextToClipboard(context, "CleanIPs", targetList.joinToString("\n"))
-                                feedback = "${targetList.size} آی‌پی تمیز در کلیپ‌بورد کپی شد."
-                            }
-                    ) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Icon(Icons.Outlined.ContentCopy, null, tint = p.accentGold, modifier = Modifier.size(15.dp))
-                            Spacer(Modifier.width(5.dp))
-                            Text(
-                                text = if (checkedIps.isNotEmpty()) "کپی انتخابی (${checkedIps.size})" else "کپی همه (${cleanIpHits.size})",
-                                color = p.textPrimary,
-                                fontWeight = FontWeight.Bold,
-                                fontSize = 11.5.sp
-                            )
-                        }
-                    }
-
-                    Box(
-                        contentAlignment = Alignment.Center,
-                        modifier = Modifier
-                            .weight(1.3f)
-                            .height(40.dp)
-                            .clip(RoundedCornerShape(12.dp))
-                            .background(p.accentGold)
-                            .clickable {
-                                singleQuickIp = null
-                                showApplyModal = true
-                            }
-                    ) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Icon(Icons.Outlined.Bolt, null, tint = p.onAccent, modifier = Modifier.size(16.dp))
-                            Spacer(Modifier.width(4.dp))
-                            Text(
-                                text = "اعمال و کلون روی کانفیگ‌ها",
-                                color = p.onAccent,
-                                fontWeight = FontWeight.ExtraBold,
-                                fontSize = 11.5.sp
-                            )
-                        }
-                    }
-                }
-            }
-
+            // Results List (Rank 1 in Liquid Glass, others in clean Neumorphism)
             LazyColumn(
                 verticalArrangement = Arrangement.spacedBy(8.dp),
-                contentPadding = PaddingValues(bottom = 18.dp),
+                contentPadding = PaddingValues(bottom = 78.dp),
                 modifier = Modifier
                     .fillMaxWidth()
                     .weight(1f)
             ) {
-                itemsIndexed(cleanIpHits, key = { _, item -> item.ip }) { rankIdx, hit ->
-                    val isChecked = hit.ip in checkedIps
+                itemsIndexed(cleanIpHits, key = { idx, hit -> "$idx-${hit.ip}-${hit.port}" }) { idx, hit ->
+                    val isPicked = hit.ip in checkedIps
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.SpaceBetween,
                         modifier = Modifier
                             .fillMaxWidth()
-                            .alanGlassCard(highlighted = rankIdx == 0, cornerRadius = 15.dp)
+                            .then(
+                                when {
+                                    isPicked -> Modifier.alanNeuInset(cornerRadius = 15.dp, accented = true)
+                                    idx == 0 -> Modifier.alanLiquidGlass(highlighted = true, cornerRadius = 15.dp, accentBorderColor = p.emerald)
+                                    else -> Modifier.alanGlassCard(cornerRadius = 15.dp)
+                                }
+                            )
                             .clickable {
-                                if (isChecked) checkedIps.remove(hit.ip) else checkedIps.add(hit.ip)
+                                if (isPicked) checkedIps.remove(hit.ip) else checkedIps.add(hit.ip)
                             }
-                            .padding(horizontal = 12.dp, vertical = 10.dp)
+                            .padding(horizontal = 11.dp, vertical = 9.dp)
                     ) {
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
                             modifier = Modifier.weight(1f)
                         ) {
                             Box(
                                 contentAlignment = Alignment.Center,
                                 modifier = Modifier
-                                    .size(22.dp)
-                                    .then(
-                                        if (isChecked) {
-                                            Modifier.clip(RoundedCornerShape(6.dp)).background(p.accentGold)
-                                        } else {
-                                            Modifier.alanNeuInset(cornerRadius = 6.dp)
-                                        }
-                                    )
+                                    .size(20.dp)
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .background(if (isPicked) p.accentGold else p.subtleBg)
                             ) {
-                                if (isChecked) {
-                                    Icon(Icons.Outlined.Check, null, tint = p.onAccent, modifier = Modifier.size(14.dp))
-                                }
+                                if (isPicked) Icon(Icons.Outlined.Check, null, tint = p.onAccent, modifier = Modifier.size(13.dp))
                             }
 
-                            LtrContent {
-                                Column {
+                            Column(verticalArrangement = Arrangement.spacedBy(2.dp), modifier = Modifier.weight(1f)) {
+                                LtrContent {
                                     Text(
                                         text = "${hit.ip}:${hit.port}",
-                                        color = p.textPrimary,
+                                        color = if (idx == 0) p.emerald else p.textPrimary,
                                         fontWeight = FontWeight.ExtraBold,
-                                        fontSize = 13.sp
+                                        fontSize = 12.5.sp,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
                                     )
+                                }
+                                LtrContent {
+                                    val metaLine = buildString {
+                                        append(hit.colo.ifBlank { hit.platform })
+                                        if (hit.jitterMs > 0) append(" • ±${hit.jitterMs}ms")
+                                        if (hit.subnet.isNotBlank()) append(" • ${hit.subnet}")
+                                    }
                                     Text(
-                                        text = "${hit.colo} • ${hit.subnet}",
+                                        text = metaLine,
                                         color = p.textMuted,
-                                        fontSize = 10.sp
+                                        fontSize = 9.8.sp,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
                                     )
                                 }
                             }
                         }
 
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(7.dp)
-                        ) {
-                            LtrContent {
-                                Text(
-                                    text = "${hit.latencyMs} ms",
-                                    color = p.emerald,
-                                    fontWeight = FontWeight.ExtraBold,
-                                    fontSize = 12.sp
-                                )
-                            }
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                             Box(
                                 contentAlignment = Alignment.Center,
                                 modifier = Modifier
-                                    .size(32.dp)
-                                    .alanNeuInset(cornerRadius = 9.dp)
-                                    .clickable {
-                                        copyPlainTextToClipboard(context, "CleanIP", hit.ip)
-                                        feedback = "آی‌پی ${hit.ip} کپی شد."
-                                    }
+                                    .alanNeuInset(cornerRadius = 8.dp)
+                                    .padding(horizontal = 7.dp, vertical = 3.dp)
                             ) {
-                                Icon(Icons.Outlined.ContentCopy, null, tint = p.textSecondary, modifier = Modifier.size(15.dp))
+                                LtrContent {
+                                    Text(
+                                        text = "${hit.latencyMs}ms",
+                                        color = if (hit.latencyMs <= 160) p.emerald else p.accentGold,
+                                        fontWeight = FontWeight.ExtraBold,
+                                        fontSize = 11.sp
+                                    )
+                                }
                             }
+
+                            AlanNeuIconButton(Icons.Outlined.ContentCopy, p.textSecondary, 30.dp) {
+                                copyPlainTextToClipboard(context, "CleanIP", "${hit.ip}:${hit.port}")
+                                feedback = "کپی شد: ${hit.ip}:${hit.port}"
+                            }
+
                             Box(
                                 contentAlignment = Alignment.Center,
                                 modifier = Modifier
-                                    .size(32.dp)
-                                    .alanGlassCard(cornerRadius = 9.dp)
-                                    .clickable {
+                                    .height(30.dp)
+                                    .alanInteractiveLiquidGlass(highlighted = idx == 0, cornerRadius = 9.dp) {
                                         singleQuickIp = hit.ip
                                         showApplyModal = true
                                     }
+                                    .padding(horizontal = 9.dp)
                             ) {
-                                Icon(Icons.Outlined.Bolt, null, tint = p.accentGold, modifier = Modifier.size(16.dp))
+                                Text("تزریق", color = p.accentGold, fontWeight = FontWeight.ExtraBold, fontSize = 10.sp)
                             }
                         }
                     }
