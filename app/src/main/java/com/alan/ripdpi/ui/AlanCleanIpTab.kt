@@ -41,6 +41,7 @@ import androidx.compose.material.icons.outlined.Tune
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import com.alan.ripdpi.core.CleanIpScannerEngine
+import com.alan.ripdpi.core.FinalMaskFragmentEngine
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
@@ -89,6 +90,13 @@ fun CleanIpScannerScreen(
         val p0 = pCsv.split(",", " ").mapNotNull { it.trim().toIntOrNull() }.firstOrNull() ?: 443
         onStartScan(src, cust, p0, maxR)
     },
+    onStartProScan: (ProCleanIpScanOptions) -> Unit = { opts ->
+        onStartUniversalScan(
+            opts.platform, opts.sourceMode, opts.customTargets, opts.portsCsv, opts.customSni,
+            if (opts.maxResults <= 0) 200 else opts.maxResults,
+            opts.gentleMode, opts.workers, opts.timeoutMs, opts.probeCount, opts.delayMs
+        )
+    },
     onStopScan: () -> Unit,
     onRefreshGithubSubnets: () -> Unit,
     onUpdateSubnetsUrl: (String) -> Unit,
@@ -120,6 +128,14 @@ fun CleanIpScannerScreen(
     var delayMsText by rememberSaveable { mutableStateOf("0") }
     var showAdvancedTuning by rememberSaveable { mutableStateOf(false) }
     var showDatacenterPicker by remember { mutableStateOf(false) }
+    var stage1Mode by rememberSaveable { mutableStateOf("TLS") }
+    var requireCertMatch by rememberSaveable { mutableStateOf(false) }
+    var requireColo by rememberSaveable { mutableStateOf(false) }
+    var requireWs by rememberSaveable { mutableStateOf(false) }
+    var fragmentEnabled by rememberSaveable { mutableStateOf(false) }
+    var finalmaskJsonText by rememberSaveable { mutableStateOf(FinalMaskFragmentEngine.PRESET_TLS_HELLO_BALANCED) }
+    var enableSpeedTest by rememberSaveable { mutableStateOf(false) }
+    var speedTestProfileIdx by rememberSaveable { mutableStateOf(-1) }
     var sourceMode by rememberSaveable { mutableStateOf("github") }
     var portsCsvText by rememberSaveable { mutableStateOf("443") }
     var customSniText by rememberSaveable { mutableStateOf("") }
@@ -658,7 +674,15 @@ fun CleanIpScannerScreen(
                         .padding(horizontal = 10.dp, vertical = 6.dp)
                 ) {
                     Text(
-                        text = "تنظیمات: ${workersText.ifBlank { "18" }} وورکر • ${timeoutMsText.ifBlank { "1800" }}ms • ${probeCountText.ifBlank { "2" }} پروب • $parsedPortCount پورت",
+                        text = buildString {
+                            append("م1:").append(stage1Mode)
+                            if (requireCertMatch) append(" • Cert✓")
+                            if (requireColo) append(" • Colo")
+                            if (requireWs) append(" • WS")
+                            if (fragmentEnabled) append(" • Frag")
+                            if (enableSpeedTest) append(if (speedTestProfileIdx >= 0) " • Speed(کانفیگ)" else " • Speed(لبه)")
+                            append(" • ").append(parsedPortCount).append(" پورت")
+                        },
                         color = p.textSecondary,
                         fontSize = 9.8.sp,
                         maxLines = 1,
@@ -701,23 +725,33 @@ fun CleanIpScannerScreen(
                                     accentBorderColor = if (gentleModeEnabled) p.emerald else p.accentGold
                                 ) {
                                     checkedIps.clear()
-                                    val maxR = maxHitsText.toIntOrNull()?.coerceIn(5, 60) ?: 25
+                                    val maxR = maxHitsText.toIntOrNull()?.coerceAtLeast(0) ?: 0
                                     val wVal = workersText.toIntOrNull() ?: if (gentleModeEnabled) 3 else 18
                                     val tVal = timeoutMsText.toIntOrNull() ?: if (gentleModeEnabled) 2200 else 1800
                                     val pVal = probeCountText.toIntOrNull() ?: 2
                                     val dVal = delayMsText.toIntOrNull() ?: if (gentleModeEnabled) 300 else 0
-                                    onStartUniversalScan(
-                                        selectedPlatform,
-                                        sourceMode,
-                                        customRangesText,
-                                        portsCsvText,
-                                        customSniText,
-                                        maxR,
-                                        gentleModeEnabled,
-                                        wVal,
-                                        tVal,
-                                        pVal,
-                                        dVal
+                                    onStartProScan(
+                                        ProCleanIpScanOptions(
+                                            platform = selectedPlatform,
+                                            sourceMode = sourceMode,
+                                            customTargets = customRangesText,
+                                            portsCsv = portsCsvText,
+                                            customSni = customSniText,
+                                            maxResults = maxR,
+                                            gentleMode = gentleModeEnabled,
+                                            workers = wVal,
+                                            timeoutMs = tVal,
+                                            probeCount = pVal,
+                                            delayMs = dVal,
+                                            stage1Mode = stage1Mode,
+                                            requireCertMatch = requireCertMatch,
+                                            requireColo = requireColo,
+                                            requireWs = requireWs,
+                                            fragmentEnabled = fragmentEnabled,
+                                            finalmaskJson = finalmaskJsonText,
+                                            enableSpeedTest = enableSpeedTest,
+                                            speedTestProfileIndex = speedTestProfileIdx
+                                        )
                                     )
                                 }
                             )
@@ -850,14 +884,29 @@ fun CleanIpScannerScreen(
                                     }
                                     LtrContent {
                                         val extra = buildString {
-                                            if (hit.colo.isNotBlank()) append(hit.colo)
-                                            if (hit.jitterMs > 0) append(" • ±${hit.jitterMs}ms")
+                                            if (hit.colo.isNotBlank()) append("Colo:${hit.colo}")
+                                            if (hit.certMatched) {
+                                                if (isNotEmpty()) append(" • ")
+                                                append("Cert✓")
+                                            }
+                                            if (hit.wsSupported) {
+                                                if (isNotEmpty()) append(" • ")
+                                                append("WS✓")
+                                            }
+                                            if (hit.downloadKbps > 0.5 || hit.uploadKbps > 0.5) {
+                                                if (isNotEmpty()) append(" • ")
+                                                append("↓${"%.0f".format(java.util.Locale.US, hit.downloadKbps)} ↑${"%.0f".format(java.util.Locale.US, hit.uploadKbps)} KB/s")
+                                            } else if (hit.jitterMs > 0) {
+                                                if (isNotEmpty()) append(" • ")
+                                                append("±${hit.jitterMs}ms")
+                                            }
                                         }
                                         if (extra.isNotBlank()) {
                                             Text(
                                                 text = extra,
-                                                color = p.textMuted,
-                                                fontSize = 9.4.sp,
+                                                color = if (hit.stagePassed >= 3) p.emerald else p.textMuted,
+                                                fontWeight = if (hit.stagePassed >= 3) FontWeight.Bold else FontWeight.Normal,
+                                                fontSize = 9.3.sp,
                                                 maxLines = 1,
                                                 overflow = TextOverflow.Ellipsis
                                             )
@@ -910,6 +959,10 @@ fun CleanIpScannerScreen(
             // Scrollable Advanced Scanner Tuning Dialog (Unlimited Ports, Port Ranges, Workers, Timeout, Probes, Delay, SNI)
             if (showAdvancedTuning) {
                 val livePortsCount = remember(portsCsvText) { CleanIpScannerEngine.parsePortList(portsCsvText).size }
+                val fmValidation = remember(fragmentEnabled, finalmaskJsonText) {
+                    if (!fragmentEnabled) true to "غیرفعال (تست خام روی TCP/TLS — پیشنهادی برای کانفیگ معمولی)"
+                    else FinalMaskFragmentEngine.validateFinalmask(finalmaskJsonText)
+                }
                 Dialog(onDismissRequest = { showAdvancedTuning = false }) {
                     CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
                         Surface(
@@ -922,7 +975,7 @@ fun CleanIpScannerScreen(
                                 verticalArrangement = Arrangement.spacedBy(10.dp),
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .heightIn(max = 560.dp)
+                                    .heightIn(max = 590.dp)
                                     .verticalScroll(rememberScrollState())
                                     .padding(16.dp)
                             ) {
@@ -932,15 +985,243 @@ fun CleanIpScannerScreen(
                                     modifier = Modifier.fillMaxWidth()
                                 ) {
                                     Text(
-                                        text = "تنظیمات پیشرفته اسکنر و پورت‌ها",
+                                        text = "تنظیمات پایپ‌لاین ۳ مرحله‌ای و Finalmask",
                                         color = p.accentGold,
                                         fontWeight = FontWeight.ExtraBold,
-                                        fontSize = 13.5.sp
+                                        fontSize = 13.sp
                                     )
                                     AlanNeuIconButton(Icons.Outlined.Close, p.textSecondary, 30.dp) {
                                         showAdvancedTuning = false
                                     }
                                 }
+
+                                // STAGE 1: TCP | TLS | HTTP Mode (AshaScanner-style)
+                                Column(
+                                    verticalArrangement = Arrangement.spacedBy(5.dp),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .alanNeuInset(cornerRadius = 13.dp)
+                                        .padding(10.dp)
+                                ) {
+                                    Text("مرحله ۱: نوع اسکن پایه (کشف سریع)", color = p.accentGold, fontWeight = FontWeight.ExtraBold, fontSize = 11.2.sp)
+                                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
+                                        listOf("TLS" to "TLS (پیشنهادی)", "TCP" to "TCP سریع", "HTTP" to "HTTP").forEach { (mKey, mLabel) ->
+                                            val sel = stage1Mode == mKey
+                                            Box(
+                                                contentAlignment = Alignment.Center,
+                                                modifier = Modifier
+                                                    .weight(1f)
+                                                    .height(33.dp)
+                                                    .then(
+                                                        if (sel) Modifier.alanLiquidGlass(highlighted = true, cornerRadius = 9.dp, accentBorderColor = p.emerald)
+                                                        else Modifier.alanGlassCard(cornerRadius = 9.dp)
+                                                    )
+                                                    .clickable { stage1Mode = mKey }
+                                            ) {
+                                                Text(mLabel, color = if (sel) p.emerald else p.textSecondary, fontWeight = if (sel) FontWeight.ExtraBold else FontWeight.SemiBold, fontSize = 10.5.sp)
+                                            }
+                                        }
+                                    }
+                                }
+
+                                // STAGE 2: Deep Edge Checks (MahsaNG Check Cert + Senpai Require Colo & Require WS)
+                                Column(
+                                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .alanNeuInset(cornerRadius = 13.dp)
+                                        .padding(10.dp)
+                                ) {
+                                    Text("مرحله ۲: اعتبارسنجی عمیق (روی سالم‌های مرحله ۱)", color = p.accentGold, fontWeight = FontWeight.ExtraBold, fontSize = 11.2.sp)
+
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        modifier = Modifier.fillMaxWidth()
+                                    ) {
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Text("تطبیق گواهی با SNI (Check Certificate)", color = p.textPrimary, fontWeight = FontWeight.Bold, fontSize = 10.8.sp)
+                                            Text("تطبیق دقیق SAN/CN گواهی با SNI (مناسب Akamai و آروان)", color = p.textMuted, fontSize = 9.2.sp)
+                                        }
+                                        Switch(
+                                            checked = requireCertMatch,
+                                            onCheckedChange = { requireCertMatch = it },
+                                            colors = SwitchDefaults.colors(checkedThumbColor = Color.White, checkedTrackColor = p.emerald)
+                                        )
+                                    }
+
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        modifier = Modifier.fillMaxWidth()
+                                    ) {
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Text("الزام نمایش Colo معتبر (Require Colo)", color = p.textPrimary, fontWeight = FontWeight.Bold, fontSize = 10.8.sp)
+                                            Text("فقط IPهایی که کد دیتاسنتر کلادفلر (Colo) برمی‌گردانند", color = p.textMuted, fontSize = 9.2.sp)
+                                        }
+                                        Switch(
+                                            checked = requireColo,
+                                            onCheckedChange = { requireColo = it },
+                                            colors = SwitchDefaults.colors(checkedThumbColor = Color.White, checkedTrackColor = p.emerald)
+                                        )
+                                    }
+
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        modifier = Modifier.fillMaxWidth()
+                                    ) {
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Text("الزام پشتیبانی WebSocket (Require WS)", color = p.textPrimary, fontWeight = FontWeight.Bold, fontSize = 10.8.sp)
+                                            Text("تست واقعی Upgrade: websocket برای اطمینان از کارکرد کانفیگ WS", color = p.textMuted, fontSize = 9.2.sp)
+                                        }
+                                        Switch(
+                                            checked = requireWs,
+                                            onCheckedChange = { requireWs = it },
+                                            colors = SwitchDefaults.colors(checkedThumbColor = Color.White, checkedTrackColor = p.emerald)
+                                        )
+                                    }
+                                }
+
+                                // STAGE 3: Real Data Flow SpeedTest (DL + UL) — Direct Edge OR User Config
+                                Column(
+                                    verticalArrangement = Arrangement.spacedBy(7.dp),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .alanNeuInset(cornerRadius = 13.dp, accented = enableSpeedTest)
+                                        .padding(10.dp)
+                                ) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        modifier = Modifier.fillMaxWidth()
+                                    ) {
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Text("مرحله ۳: تست سرعت و دیتافلو (↓ DL / ↑ UL)", color = if (enableSpeedTest) p.emerald else p.accentGold, fontWeight = FontWeight.ExtraBold, fontSize = 11.2.sp)
+                                            Text("حذف IPهای زامبی بدون عبور دیتا روی دانلود و آپلود واقعی", color = p.textMuted, fontSize = 9.2.sp)
+                                        }
+                                        Switch(
+                                            checked = enableSpeedTest,
+                                            onCheckedChange = { enableSpeedTest = it },
+                                            colors = SwitchDefaults.colors(checkedThumbColor = Color.White, checkedTrackColor = p.emerald)
+                                        )
+                                    }
+
+                                    if (enableSpeedTest) {
+                                        Text("منبع تست سرعت مرحله ۳:", color = p.textSecondary, fontWeight = FontWeight.Bold, fontSize = 10.sp)
+                                        Row(
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .horizontalScroll(rememberScrollState())
+                                        ) {
+                                            val directSel = speedTestProfileIdx < 0 || speedTestProfileIdx !in profiles.indices
+                                            Box(
+                                                contentAlignment = Alignment.Center,
+                                                modifier = Modifier
+                                                    .height(30.dp)
+                                                    .then(if (directSel) Modifier.alanLiquidGlass(highlighted = true, cornerRadius = 9.dp, accentBorderColor = p.emerald) else Modifier.alanGlassCard(cornerRadius = 9.dp))
+                                                    .clickable { speedTestProfileIdx = -1 }
+                                                    .padding(horizontal = 10.dp)
+                                            ) {
+                                                Text("مستقیم لبه (بدون کانفیگ)", color = if (directSel) p.emerald else p.textSecondary, fontWeight = FontWeight.Bold, fontSize = 9.8.sp)
+                                            }
+                                            profiles.take(25).forEachIndexed { pIdx, prof ->
+                                                val pSel = speedTestProfileIdx == pIdx
+                                                Box(
+                                                    contentAlignment = Alignment.Center,
+                                                    modifier = Modifier
+                                                        .height(30.dp)
+                                                        .then(if (pSel) Modifier.alanLiquidGlass(highlighted = true, cornerRadius = 9.dp, accentBorderColor = p.accentGold) else Modifier.alanGlassCard(cornerRadius = 9.dp))
+                                                        .clickable { speedTestProfileIdx = pIdx }
+                                                        .padding(horizontal = 10.dp)
+                                                ) {
+                                                    Text(
+                                                        text = prof.name.take(18),
+                                                        color = if (pSel) p.accentGold else p.textSecondary,
+                                                        fontWeight = FontWeight.Bold,
+                                                        fontSize = 9.8.sp,
+                                                        maxLines = 1
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+
+                                // OPTIONAL FRAGMENT FEATURE (PattN Finalmask JSON) — OFF BY DEFAULT
+                                Column(
+                                    verticalArrangement = Arrangement.spacedBy(7.dp),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .alanNeuInset(cornerRadius = 13.dp, accented = fragmentEnabled)
+                                        .padding(10.dp)
+                                ) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        modifier = Modifier.fillMaxWidth()
+                                    ) {
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Text("فرگمنت اختیاری (Finalmask PattN)", color = if (fragmentEnabled) p.accentGold else p.textPrimary, fontWeight = FontWeight.ExtraBold, fontSize = 11.2.sp)
+                                            Text("فقط وقتی روی کانفیگ خود فرگمنت می‌گذارید فعال کنید (پیش‌فرض خاموش)", color = p.textMuted, fontSize = 9.2.sp)
+                                        }
+                                        Switch(
+                                            checked = fragmentEnabled,
+                                            onCheckedChange = { fragmentEnabled = it },
+                                            colors = SwitchDefaults.colors(checkedThumbColor = Color.White, checkedTrackColor = p.accentGold)
+                                        )
+                                    }
+
+                                    if (fragmentEnabled) {
+                                        Row(
+                                            horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .horizontalScroll(rememberScrollState())
+                                        ) {
+                                            listOf(
+                                                "TLS Hello متعادل" to FinalMaskFragmentEngine.PRESET_TLS_HELLO_BALANCED,
+                                                "TLS Hello چندمرحله‌ای" to FinalMaskFragmentEngine.PRESET_TLS_HELLO_STRICT,
+                                                "TCP بسته‌های 1-3" to FinalMaskFragmentEngine.PRESET_TCP_1_3_MERGED
+                                            ).forEach { (lbl, jsonPreset) ->
+                                                Box(
+                                                    contentAlignment = Alignment.Center,
+                                                    modifier = Modifier
+                                                        .height(27.dp)
+                                                        .alanGlassCard(cornerRadius = 8.dp)
+                                                        .clickable { finalmaskJsonText = jsonPreset }
+                                                        .padding(horizontal = 9.dp)
+                                                ) {
+                                                    Text(lbl, color = p.accentGold, fontWeight = FontWeight.Bold, fontSize = 9.5.sp)
+                                                }
+                                            }
+                                        }
+
+                                        AlanSheetTextField(
+                                            label = "Finalmask JSON (فقط type: fragment در tcp)",
+                                            value = finalmaskJsonText,
+                                            onValueChange = { finalmaskJsonText = it },
+                                            ltr = true,
+                                            singleLine = false
+                                        )
+
+                                        Text(
+                                            text = if (fmValidation.first) "✅ ${fmValidation.second}" else "⚠️ ${fmValidation.second}",
+                                            color = if (fmValidation.first) p.emerald else p.danger,
+                                            fontWeight = FontWeight.Bold,
+                                            fontSize = 9.8.sp
+                                        )
+                                    }
+                                }
+
+                                // SNI / Host + Tuning + Unlimited Ports + Unlimited Max Results
+                                AlanSheetTextField(
+                                    label = "SNI / Host تست (مثلاً a248.e.akamai.net — خالی = خودکار)",
+                                    value = customSniText,
+                                    onValueChange = { customSniText = it },
+                                    ltr = true
+                                )
 
                                 Row(horizontalArrangement = Arrangement.spacedBy(7.dp), modifier = Modifier.fillMaxWidth()) {
                                     AlanSheetTextField(
@@ -975,11 +1256,11 @@ fun CleanIpScannerScreen(
                                         modifier = Modifier.weight(1f)
                                     )
                                     AlanSheetTextField(
-                                        label = "حداکثر نتیجه",
+                                        label = "سقف نتیجه (0=نامحدود)",
                                         value = maxHitsText,
-                                        onValueChange = { maxHitsText = it.filter(Char::isDigit).take(2) },
+                                        onValueChange = { maxHitsText = it.filter(Char::isDigit).take(4) },
                                         ltr = true,
-                                        modifier = Modifier.weight(0.9f)
+                                        modifier = Modifier.weight(1f)
                                     )
                                 }
 
@@ -990,7 +1271,7 @@ fun CleanIpScannerScreen(
                                         modifier = Modifier.fillMaxWidth()
                                     ) {
                                         Text(
-                                            text = "پورت‌های هدف (بدون محدودیت تعداد + رنج مثل 8000-8020)",
+                                            text = "پورت‌های هدف (نامحدود + رنج مثل 8000-8020)",
                                             color = p.textPrimary,
                                             fontWeight = FontWeight.Bold,
                                             fontSize = 10.5.sp,
@@ -1038,13 +1319,6 @@ fun CleanIpScannerScreen(
                                         }
                                     }
                                 }
-
-                                AlanSheetTextField(
-                                    label = "SNI / Host تست (اختیاری — خالی = خودکار)",
-                                    value = customSniText,
-                                    onValueChange = { customSniText = it },
-                                    ltr = true
-                                )
 
                                 Box(
                                     contentAlignment = Alignment.Center,

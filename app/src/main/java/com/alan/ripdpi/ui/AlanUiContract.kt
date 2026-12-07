@@ -229,7 +229,35 @@ data class CleanIpHit(
     val subnet: String = "",
     val colo: String = "CF",
     val jitterMs: Int = 0,
-    val platform: String = "CF"
+    val platform: String = "CF",
+    val certMatched: Boolean = false,
+    val wsSupported: Boolean = false,
+    val downloadKbps: Double = 0.0,
+    val uploadKbps: Double = 0.0,
+    val stagePassed: Int = 1,
+    val scanNote: String = ""
+)
+
+data class ProCleanIpScanOptions(
+    val platform: String = "CLOUDFLARE",
+    val sourceMode: String = "github",
+    val customTargets: String = "",
+    val portsCsv: String = "443",
+    val customSni: String = "",
+    val maxResults: Int = 0, // 0 = unlimited (no 60-result cap!)
+    val gentleMode: Boolean = false,
+    val workers: Int = 18,
+    val timeoutMs: Int = 1800,
+    val probeCount: Int = 2,
+    val delayMs: Int = 0,
+    val stage1Mode: String = "TLS", // TCP | TLS | HTTP
+    val requireCertMatch: Boolean = false,
+    val requireColo: Boolean = false,
+    val requireWs: Boolean = false,
+    val fragmentEnabled: Boolean = false, // Optional feature (OFF by default)
+    val finalmaskJson: String = "",
+    val enableSpeedTest: Boolean = false,
+    val speedTestProfileIndex: Int = -1 // -1 = Direct Edge DL/UL, >=0 = User Config SpeedTest
 )
 
 data class CleanIpScanState(
@@ -444,6 +472,21 @@ interface AlanEngineController {
         maxResults: Int = 20
     ) {}
 
+    fun startProCleanIpScan(options: ProCleanIpScanOptions) {
+        startUniversalIpScan(
+            platform = options.platform,
+            sourceMode = options.sourceMode,
+            customTargets = options.customTargets,
+            portsCsv = options.portsCsv,
+            customSni = options.customSni,
+            maxResults = if (options.maxResults <= 0) 200 else options.maxResults,
+            gentleMode = options.gentleMode,
+            workers = options.workers,
+            timeoutMs = options.timeoutMs,
+            probeCount = options.probeCount,
+            delayMs = options.delayMs
+        )
+    }
     fun stopCleanIpScan() {}
 
     fun refreshSubnetsFromGithub() {}

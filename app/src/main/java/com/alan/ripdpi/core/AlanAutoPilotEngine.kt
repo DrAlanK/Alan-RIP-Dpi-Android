@@ -1,5 +1,9 @@
 package com.alan.ripdpi.core
 
+import com.alan.ripdpi.ui.CleanIpHit
+
+import com.alan.ripdpi.ui.ProCleanIpScanOptions
+
 import com.alan.ripdpi.ui.SubUpsertResult
 
 import com.alan.ripdpi.ui.CloudRepoSpeedRow
@@ -1738,6 +1742,586 @@ class AlanAutoPilotEngine private constructor(context: Context) : AlanEngineCont
                 )
             }
             appendLog("Loaded ${list.size} Clean-IP subnet(s) from GitHub.")
+        }
+    }
+
+    override fun startProCleanIpScan(options: ProCleanIpScanOptions) {
+        cleanIpScanJob?.cancel()
+        cleanIpScanJob = scope.launch {
+            val dcTag = options.platform.trim().uppercase(Locale.US).ifBlank { "CLOUDFLARE" }
+            val ports = CleanIpScannerEngine.parsePortList(options.portsCsv)
+            val firstPort = ports.firstOrNull() ?: 443
+            val stage1Mode = options.stage1Mode.trim().uppercase(Locale.US).takeIf { it in setOf("TCP", "TLS", "HTTP") } ?: "TLS"
+            val effWorkers = if (options.gentleMode) options.workers.coerceIn(1, 5) else options.workers.coerceIn(2, 48)
+            val effDelay = if (options.gentleMode) options.delayMs.coerceAtLeast(240) else options.delayMs.coerceAtLeast(0)
+            val effTimeout = options.timeoutMs.coerceIn(500, 6000)
+            val effProbes = options.probeCount.coerceIn(1, 5)
+            val resultCap = if (options.maxResults <= 0) Int.MAX_VALUE else options.maxResults.coerceIn(1, 1000)
+
+            // Parse & validate Finalmask ONLY if user explicitly enabled optional Fragment feature
+            val activeFinalmaskJson = if (options.fragmentEnabled) {
+                options.finalmaskJson.trim().ifBlank { FinalMaskFragmentEngine.PRESET_TLS_HELLO_BALANCED }
+            } else {
+                ""
+            }
+            val parsedMasks: List<FinalMaskFragmentEngine.FragCfg> = if (options.fragmentEnabled) {
+                try {
+                    val m = FinalMaskFragmentEngine.parseFinalmask(activeFinalmaskJson)
+                    if (m.isEmpty()) {
+                        _cleanIpState.update {
+                            it.copy(
+                                isRunning = false,
+                                percent = 0,
+                                summary = "خطا در Finalmask: هیچ ماسک fragment در آرایه tcp یافت نشد."
+                            )
+                        }
+                        return@launch
+                    }
+                    m
+                } catch (e: Throwable) {
+                    _cleanIpState.update {
+                        it.copy(
+                            isRunning = false,
+                            percent = 0,
+                            summary = "خطا در Finalmask: ${e.message ?: "JSON نامعتبر"}"
+                        )
+                    }
+                    appendLog("[IP-Scanner] Finalmask parse error: ${e.message}")
+                    return@launch
+                }
+            } else {
+                emptyList()
+            }
+
+            _cleanIpHits.value = emptyList()
+            _cleanIpState.update {
+                it.copy(
+                    isRunning = true,
+                    sourceMode = options.sourceMode,
+                    port = firstPort,
+                    platform = dcTag,
+                    portsCsv = ports.joinToString(","),
+                    customSni = options.customSni.trim(),
+                    gentleMode = options.gentleMode,
+                    percent = 2,
+                    summary = "آماده‌سازی پایپ‌لاین ۳ مرحله‌ای [${CleanIpScannerEngine.datacenterDisplayName(dcTag)}]..."
+                )
+            }
+
+            try {
+                if (options.sourceMode == "github" || options.sourceMode == "default") {
+                    cleanIpEngine.fetchCategorizedSubnetsFromGithub(_settings.value.subnetsRepoUrl)
+                    val tagsNow = cleanIpEngine.getAvailableDatacenterTags()
+                    _cleanIpState.update { it.copy(availableDatacenters = tagsNow) }
+                }
+
+                var explicitTargets: List<Pair<String, Int?>> = emptyList()
+                var effectiveSni = options.customSni.trim()
+                val subnets: List<String> = when {
+                    options.sourceMode == "custom" || options.sourceMode == "file" || dcTag == "CUSTOM" -> {
+                        val parsed = cleanIpEngine.parseUniversalTargets(options.customTargets)
+                        explicitTargets = parsed.explicitEndpoints
+                        if (effectiveSni.isBlank() && parsed.inferredSni.isNotBlank()) {
+                            effectiveSni = parsed.inferredSni
+                        }
+                        if (parsed.cidrs.isNotEmpty() || explicitTargets.isNotEmpty()) {
+                            parsed.cidrs
+                        } else {
+                            cleanIpEngine.getSubnetsForDatacenterTag(if (dcTag == "CUSTOM") "ALL" else dcTag)
+                        }
+                    }
+                    else -> cleanIpEngine.getSubnetsForDatacenterTag(dcTag)
+                }
+
+                // Build candidate list (unlimited explicit targets + scaled subnet sampling)
+                val candidates = ArrayList<Triple<String, Int, String>>()
+                val seenCand = HashSet<String>()
+                for ((ip, fixedPort) in explicitTargets) {
+                    val tPorts = if (fixedPort != null) listOf(fixedPort) else ports
+                    for (p in tPorts) {
+                        if (seenCand.add("$ip:$p")) candidates.add(Triple(ip, p, "custom"))
+                    }
+                }
+                val basePoolTarget = when {
+                    options.gentleMode -> 110
+                    options.maxResults <= 0 -> 260
+                    else -> maxOf(190, options.maxResults * 3).coerceAtMost(600)
+                }
+                val remBudget = (basePoolTarget - candidates.size).coerceAtLeast(if (subnets.isNotEmpty() && candidates.isEmpty()) 120 else 0)
+                if (subnets.isNotEmpty() && remBudget > 0) {
+                    val ipsNeeded = when {
+                        ports.size <= 1 -> remBudget.coerceIn(24, 420)
+                        ports.size <= 6 -> (remBudget / ports.size).coerceIn(14, 120)
+                        ports.size <= 20 -> (remBudget / ports.size).coerceIn(6, 36)
+                        else -> 8
+                    }
+                    val sampled = cleanIpEngine.sampleCandidateIps(subnets, ipsNeeded)
+                    for ((ip, cidr) in sampled) {
+                        for (p in ports) {
+                            if (seenCand.add("$ip:$p")) candidates.add(Triple(ip, p, cidr))
+                        }
+                    }
+                }
+
+                if (candidates.isEmpty()) {
+                    _cleanIpState.update { it.copy(isRunning = false, percent = 0, summary = "هیچ IP یا رنجی برای اسکن پیدا نشد.") }
+                    return@launch
+                }
+
+                val defaultPlatName = CleanIpScannerEngine.datacenterDisplayName(dcTag)
+                val needStage2 = options.requireCertMatch || options.requireColo || options.requireWs ||
+                    (stage1Mode != "HTTP" && dcTag in setOf("CLOUDFLARE", "ARVAN", "ALL"))
+                val needStage3 = options.enableSpeedTest
+                val tunedOpts = options.copy(
+                    stage1Mode = stage1Mode,
+                    workers = effWorkers,
+                    timeoutMs = effTimeout,
+                    probeCount = effProbes,
+                    delayMs = effDelay
+                )
+
+                val stageFlags = buildList {
+                    add("م1:$stage1Mode")
+                    if (options.requireCertMatch) add("Cert")
+                    if (options.requireColo) add("Colo")
+                    if (options.requireWs) add("WS")
+                    if (options.fragmentEnabled) add("Frag(${parsedMasks.size})")
+                    if (needStage3) add(if (options.speedTestProfileIndex >= 0) "Speed(Config)" else "Speed(Direct)")
+                }.joinToString(" • ")
+
+                _cleanIpState.update {
+                    it.copy(
+                        loadedSubnetsCount = subnets.size + explicitTargets.size,
+                        percent = 5,
+                        summary = "مرحله ۱ ($stageFlags) • ${candidates.size} کاندیدا..."
+                    )
+                }
+                appendLog("[ProScanner] Start | DC=$dcTag | $stageFlags | Candidates=${candidates.size} | W=$effWorkers | T=${effTimeout}ms")
+
+                // ================= STAGE 1: Fast TCP / TLS / HTTP Discovery =================
+                data class Stage1Winner(
+                    val ip: String,
+                    val port: Int,
+                    val cidr: String,
+                    val res: ProCleanIpPipeline.Stage1Result
+                )
+                val stage1Sem = kotlinx.coroutines.sync.Semaphore(effWorkers)
+                val stage1Wins = java.util.Collections.synchronizedList(ArrayList<Stage1Winner>())
+                var s1Done = 0
+                val totalCand = candidates.size
+
+                withContext(Dispatchers.IO) {
+                    coroutineScope {
+                        candidates.map { (ip, port, cidr) ->
+                            async {
+                                if (!isActive) return@async
+                                stage1Sem.withPermit {
+                                    if (!isActive) return@withPermit
+                                    if (effDelay > 0) {
+                                        val jitter = kotlin.random.Random.nextLong(0L, (effDelay / 2).coerceAtLeast(1).toLong())
+                                        delay(effDelay.toLong() + jitter)
+                                    }
+                                    val r1 = ProCleanIpPipeline.probeStage1(
+                                        ip = ip,
+                                        port = port,
+                                        sni = effectiveSni,
+                                        options = tunedOpts,
+                                        masks = parsedMasks,
+                                        defaultPlatformLabel = defaultPlatName
+                                    )
+                                    synchronized(stage1Wins) {
+                                        s1Done++
+                                        if (r1.ok) {
+                                            stage1Wins.add(Stage1Winner(ip, port, cidr, r1))
+                                        }
+                                        val pctEnd = if (needStage2 || needStage3) 45 else 98
+                                        val pct = (5 + ((s1Done * (pctEnd - 5)) / totalCand.coerceAtLeast(1))).coerceIn(5, pctEnd)
+                                        if (s1Done % 4 == 0 || s1Done == totalCand) {
+                                            _cleanIpState.update {
+                                                it.copy(
+                                                    percent = pct,
+                                                    summary = "مرحله ۱ ($stage1Mode): $s1Done/$totalCand • سالم: ${stage1Wins.size}"
+                                                )
+                                            }
+                                            if (!needStage2 && !needStage3) {
+                                                _cleanIpHits.value = stage1Wins.sortedBy { it.res.latencyMs }.take(resultCap).map { w ->
+                                                    CleanIpHit(
+                                                        ip = w.ip,
+                                                        port = w.port,
+                                                        latencyMs = w.res.latencyMs,
+                                                        subnet = w.cidr,
+                                                        colo = w.res.detectedColo,
+                                                        jitterMs = w.res.jitterMs,
+                                                        platform = w.res.detectedPlatform.ifBlank { defaultPlatName },
+                                                        certMatched = w.res.certMatched,
+                                                        stagePassed = 1,
+                                                        scanNote = w.res.note
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }.awaitAll()
+                    }
+                }
+
+                val s1Sorted = synchronized(stage1Wins) { stage1Wins.sortedBy { it.res.latencyMs } }
+                if (s1Sorted.isEmpty()) {
+                    _cleanIpState.update { it.copy(isRunning = false, percent = 100, summary = "مرحله ۱: هیچ IP پاسخگویی یافت نشد.") }
+                    return@launch
+                }
+
+                if (!needStage2 && !needStage3) {
+                    val finalHits = s1Sorted.take(resultCap).map { w ->
+                        CleanIpHit(
+                            ip = w.ip,
+                            port = w.port,
+                            latencyMs = w.res.latencyMs,
+                            subnet = w.cidr,
+                            colo = w.res.detectedColo,
+                            jitterMs = w.res.jitterMs,
+                            platform = w.res.detectedPlatform.ifBlank { defaultPlatName },
+                            certMatched = w.res.certMatched,
+                            stagePassed = 1,
+                            scanNote = w.res.note
+                        )
+                    }
+                    _cleanIpHits.value = finalHits
+                    _cleanIpState.update {
+                        it.copy(
+                            isRunning = false,
+                            percent = 100,
+                            summary = "اسکن کامل شد: ${finalHits.size} IP سالم (بهترین: ${finalHits.first().latencyMs}ms)"
+                        )
+                    }
+                    return@launch
+                }
+
+                // ================= STAGE 2: Deep Edge Verification (Cert/SNI + Colo + WS) =================
+                val stage2Input = if (resultCap == Int.MAX_VALUE) s1Sorted else s1Sorted.take(maxOf(resultCap * 3, 60))
+                val stage2Hits = java.util.Collections.synchronizedList(ArrayList<CleanIpHit>())
+
+                if (needStage2) {
+                    _cleanIpState.update {
+                        it.copy(
+                            percent = 46,
+                            summary = "مرحله ۲ (بررسی Cert/Colo/WS روی ${stage2Input.size} IP سالم مرحله ۱)..."
+                        )
+                    }
+                    val s2Workers = effWorkers.coerceIn(1, 10)
+                    val s2Sem = kotlinx.coroutines.sync.Semaphore(s2Workers)
+                    var s2Done = 0
+                    val s2Total = stage2Input.size
+
+                    withContext(Dispatchers.IO) {
+                        coroutineScope {
+                            stage2Input.map { w ->
+                                async {
+                                    if (!isActive) return@async
+                                    s2Sem.withPermit {
+                                        if (!isActive) return@withPermit
+                                        val r2 = ProCleanIpPipeline.probeStage2(
+                                            ip = w.ip,
+                                            port = w.port,
+                                            sni = effectiveSni,
+                                            options = tunedOpts,
+                                            masks = parsedMasks,
+                                            stage1 = w.res
+                                        )
+                                        synchronized(stage2Hits) {
+                                            s2Done++
+                                            if (r2.ok) {
+                                                stage2Hits.add(
+                                                    CleanIpHit(
+                                                        ip = w.ip,
+                                                        port = w.port,
+                                                        latencyMs = r2.latencyMs,
+                                                        subnet = w.cidr,
+                                                        colo = r2.colo,
+                                                        jitterMs = w.res.jitterMs,
+                                                        platform = r2.detectedPlatform.ifBlank { defaultPlatName },
+                                                        certMatched = r2.certMatched,
+                                                        wsSupported = r2.wsSupported,
+                                                        stagePassed = 2,
+                                                        scanNote = r2.note
+                                                    )
+                                                )
+                                            }
+                                            val pctEnd = if (needStage3) 72 else 98
+                                            val pct = (46 + ((s2Done * (pctEnd - 46)) / s2Total.coerceAtLeast(1))).coerceIn(46, pctEnd)
+                                            _cleanIpState.update {
+                                                it.copy(
+                                                    percent = pct,
+                                                    summary = "مرحله ۲: $s2Done/$s2Total • تاییدشده: ${stage2Hits.size}"
+                                                )
+                                            }
+                                            if (!needStage3) {
+                                                _cleanIpHits.value = stage2Hits.sortedBy { it.latencyMs }.take(resultCap)
+                                            }
+                                        }
+                                    }
+                                }
+                            }.awaitAll()
+                        }
+                    }
+                } else {
+                    s1Sorted.forEach { w ->
+                        stage2Hits.add(
+                            CleanIpHit(
+                                ip = w.ip,
+                                port = w.port,
+                                latencyMs = w.res.latencyMs,
+                                subnet = w.cidr,
+                                colo = w.res.detectedColo,
+                                jitterMs = w.res.jitterMs,
+                                platform = w.res.detectedPlatform.ifBlank { defaultPlatName },
+                                certMatched = w.res.certMatched,
+                                stagePassed = 1,
+                                scanNote = w.res.note
+                            )
+                        )
+                    }
+                }
+
+                val s2Sorted = synchronized(stage2Hits) { stage2Hits.sortedBy { it.latencyMs } }
+                if (s2Sorted.isEmpty()) {
+                    _cleanIpState.update {
+                        it.copy(
+                            isRunning = false,
+                            percent = 100,
+                            summary = "مرحله ۲: از ${stage2Input.size} IP مرحله اول، هیچ‌کدام شرط‌های Cert/Colo/WS را پاس نکردند."
+                        )
+                    }
+                    return@launch
+                }
+
+                if (!needStage3) {
+                    val finalHits = s2Sorted.take(resultCap)
+                    _cleanIpHits.value = finalHits
+                    _cleanIpState.update {
+                        it.copy(
+                            isRunning = false,
+                            percent = 100,
+                            summary = "اسکن ۲ مرحله‌ای کامل شد: ${finalHits.size} IP تاییدشده (بهترین: ${finalHits.first().latencyMs}ms)"
+                        )
+                    }
+                    appendLog("[ProScanner] Stage 2 Done: ${finalHits.size} verified IPs.")
+                    return@launch
+                }
+
+                // ================= STAGE 3: Real Data Flow SpeedTest (DL + UL KB/s) =================
+                val speedTargetPool = if (resultCap == Int.MAX_VALUE) s2Sorted.take(80) else s2Sorted.take(maxOf(resultCap * 2, 24).coerceAtMost(80))
+                val s3Winners = java.util.Collections.synchronizedList(ArrayList<CleanIpHit>())
+                val userProfiles = _profiles.value
+                val selectedConfig = if (options.speedTestProfileIndex in userProfiles.indices) userProfiles[options.speedTestProfileIndex] else null
+
+                if (selectedConfig != null) {
+                    // Stage 3B: Real Xray Config Speed Test (Senpai-style) with optional FinalMaskLoopbackProxy
+                    _cleanIpState.update {
+                        it.copy(
+                            percent = 73,
+                            summary = "مرحله ۳: تست سرعت با کانفیگ '${selectedConfig.name.take(22)}' روی ${speedTargetPool.size} IP..."
+                        )
+                    }
+                    val cfg = _settings.value
+                    var s3Done = 0
+                    val s3Total = speedTargetPool.size
+
+                    pipelineMutex.withLock {
+                        if (_engineState.value == EngineState.CONNECTED) {
+                            teardownActiveRuntime()
+                            _engineState.value = EngineState.DISCONNECTED
+                        }
+                        val chunks = speedTargetPool.chunked(4)
+                        for (chunk in chunks) {
+                            if (!isActive) break
+                            val laneSpecs = chunk.map { hit ->
+                                // Preserve original SNI/Host on profile; only bind target port + endpoint IP
+                                val clonedProf = selectedConfig.copy(
+                                    uid = "${selectedConfig.uid}_${hit.ip}_${hit.port}",
+                                    port = hit.port
+                                )
+                                clonedProf to hit.ip
+                            }
+                            val multiSession = try {
+                                UriConfigCodec.compileMultiLaneProbeSession(laneSpecs, cfg)
+                            } catch (_: Throwable) {
+                                null
+                            } ?: continue
+
+                            val bridges = ArrayList<FullDuplexMutatorBridge>(multiSession.lanes.size)
+                            val fmProxies = ArrayList<FinalMaskLoopbackProxy>()
+                            xrayCoreManager.probeSilentMode = true
+                            try {
+                                for ((lIdx, lane) in multiSession.lanes.withIndex()) {
+                                    val hit = chunk[lIdx]
+                                    val fmProxy = if (options.fragmentEnabled && parsedMasks.isNotEmpty()) {
+                                        FinalMaskLoopbackProxy.start(
+                                            enabled = true,
+                                            finalmaskJson = activeFinalmaskJson,
+                                            targetHost = hit.ip,
+                                            targetPort = hit.port
+                                        )
+                                    } else null
+                                    if (fmProxy != null) fmProxies.add(fmProxy)
+
+                                    val plan = UriConfigCodec.buildBalancedRacePlan(lane.profile, cfg)
+                                    val vec = plan.first()
+                                    val br = FullDuplexMutatorBridge(
+                                        listenPort = lane.bridgePort,
+                                        initialRemoteHost = fmProxy?.host ?: hit.ip,
+                                        initialRemotePort = fmProxy?.port ?: hit.port,
+                                        initialVector = vec,
+                                        initialCustomStride = cfg.forwardStrideBytes,
+                                        initialJitterBytes = cfg.strideJitterBytes,
+                                        // Pure TCP passthrough when Fragment is OFF; FinalMask proxy handles fragment when ON
+                                        initialRawPassthrough = true
+                                    )
+                                    br.start()
+                                    bridges.add(br)
+                                }
+
+                                if (xrayCoreManager.startCore(multiSession.configJson)) {
+                                    waitLocalHttpReady(multiSession.lanes.first().httpPort, 500L)
+                                    coroutineScope {
+                                        multiSession.lanes.mapIndexed { lIdx, lane ->
+                                            async(Dispatchers.IO) {
+                                                val hit = chunk[lIdx]
+                                                try {
+                                                    val pRes = TunnelStreamVerifier.probeTunnelAndGeo(
+                                                        httpPort = lane.httpPort,
+                                                        timeoutMs = 2600L,
+                                                        fetchGeo = false
+                                                    )
+                                                    if (pRes.ok && pRes.latencyMs > 0) {
+                                                        val dlRes = TunnelStreamVerifier.measureSustainedDownloadKbps(lane.httpPort, 3000L)
+                                                        val ulRes = TunnelStreamVerifier.measureAccurateUploadKbps(lane.httpPort, 3000L)
+                                                        if (dlRes.ok && dlRes.kbps > 1.0f) {
+                                                            val enriched = hit.copy(
+                                                                latencyMs = pRes.latencyMs,
+                                                                downloadKbps = dlRes.kbps.toDouble(),
+                                                                uploadKbps = if (ulRes.ok) ulRes.kbps.toDouble() else 0.0,
+                                                                stagePassed = 3,
+                                                                scanNote = buildString {
+                                                                    if (hit.scanNote.isNotBlank()) append(hit.scanNote).append(" • ")
+                                                                    append("Config OK")
+                                                                }
+                                                            )
+                                                            synchronized(s3Winners) {
+                                                                s3Winners.add(enriched)
+                                                                _cleanIpHits.value = s3Winners
+                                                                    .sortedByDescending { (it.downloadKbps * 1.4 + it.uploadKbps) - (it.latencyMs / 10.0) }
+                                                                    .take(resultCap)
+                                                            }
+                                                        }
+                                                    }
+                                                } catch (_: Throwable) {
+                                                } finally {
+                                                    synchronized(s3Winners) {
+                                                        s3Done++
+                                                        val pct = (73 + ((s3Done * 25) / s3Total.coerceAtLeast(1))).coerceIn(73, 98)
+                                                        _cleanIpState.update {
+                                                            it.copy(
+                                                                percent = pct,
+                                                                summary = "مرحله ۳ (تست کانفیگ): $s3Done/$s3Total • دیتافلو سالم: ${s3Winners.size}"
+                                                            )
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }.awaitAll()
+                                    }
+                                }
+                            } finally {
+                                xrayCoreManager.stopCore()
+                                bridges.forEach { it.stop() }
+                                fmProxies.forEach { it.close() }
+                                xrayCoreManager.probeSilentMode = false
+                            }
+                        }
+                    }
+                } else {
+                    // Stage 3A: Direct Edge SpeedTest (DL + UL KB/s) without stopping active VPN or needing a config
+                    _cleanIpState.update {
+                        it.copy(
+                            percent = 73,
+                            summary = "مرحله ۳: تست دیتافلوی مستقیم لبه (↓ DL / ↑ UL) روی ${speedTargetPool.size} IP..."
+                        )
+                    }
+                    val s3Sem = kotlinx.coroutines.sync.Semaphore(4)
+                    var s3Done = 0
+                    val s3Total = speedTargetPool.size
+                    withContext(Dispatchers.IO) {
+                        coroutineScope {
+                            speedTargetPool.map { hit ->
+                                async {
+                                    if (!isActive) return@async
+                                    s3Sem.withPermit {
+                                        if (!isActive) return@withPermit
+                                        val sp = ProCleanIpPipeline.probeDirectEdgeSpeed(
+                                            ip = hit.ip,
+                                            port = hit.port,
+                                            sni = effectiveSni,
+                                            options = tunedOpts,
+                                            masks = parsedMasks
+                                        )
+                                        synchronized(s3Winners) {
+                                            s3Done++
+                                            if (sp.ok) {
+                                                s3Winners.add(
+                                                    hit.copy(
+                                                        downloadKbps = sp.downloadKbps,
+                                                        uploadKbps = sp.uploadKbps,
+                                                        stagePassed = 3,
+                                                        scanNote = sp.note
+                                                    )
+                                                )
+                                                _cleanIpHits.value = s3Winners
+                                                    .sortedByDescending { (it.downloadKbps * 1.4 + it.uploadKbps) - (it.latencyMs / 10.0) }
+                                                    .take(resultCap)
+                                            }
+                                            val pct = (73 + ((s3Done * 25) / s3Total.coerceAtLeast(1))).coerceIn(73, 98)
+                                            _cleanIpState.update {
+                                                it.copy(
+                                                    percent = pct,
+                                                    summary = "مرحله ۳ (دیتافلو): $s3Done/$s3Total • سالم: ${s3Winners.size}"
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                            }.awaitAll()
+                        }
+                    }
+                }
+
+                val finalSpeedHits = synchronized(s3Winners) {
+                    s3Winners.sortedByDescending { (it.downloadKbps * 1.4 + it.uploadKbps) - (it.latencyMs / 10.0) }.take(resultCap)
+                }
+                _cleanIpHits.value = finalSpeedHits
+                _cleanIpState.update {
+                    it.copy(
+                        isRunning = false,
+                        percent = 100,
+                        summary = if (finalSpeedHits.isNotEmpty()) {
+                            val top = finalSpeedHits.first()
+                            "پایپ‌لاین ۳ مرحله‌ای کامل شد: ${finalSpeedHits.size} IP با دیتافلو واقعی (بهترین: ${top.latencyMs}ms • ↓${"%.0f".format(Locale.US, top.downloadKbps)} ↑${"%.0f".format(Locale.US, top.uploadKbps)} KB/s)"
+                        } else {
+                            "مرحله ۳: هیچ‌کدام از ${speedTargetPool.size} IP دیتافلو واقعی (DL/UL) ندادند."
+                        }
+                    )
+                }
+                appendLog("[ProScanner] Stage 3 Done: ${finalSpeedHits.size} speed-verified IPs.")
+            } catch (_: CancellationException) {
+                _cleanIpState.update { it.copy(isRunning = false, summary = "اسکن IP متوقف شد.") }
+            } catch (t: Throwable) {
+                _cleanIpState.update { it.copy(isRunning = false, summary = "خطا در اسکنر: ${t.javaClass.simpleName}") }
+                appendLog("[ProScanner] Error: ${t.message}")
+            } finally {
+                _cleanIpState.update { it.copy(isRunning = false) }
+            }
         }
     }
 
