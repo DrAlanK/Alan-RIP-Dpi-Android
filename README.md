@@ -8,7 +8,7 @@
 ![Platform](https://img.shields.io/badge/platform-Android%207.0%2B-3DDC84.svg?style=flat-square&logo=android&logoColor=white)
 ![Kotlin](https://img.shields.io/badge/kotlin-Jetpack%20Compose%20%2B%20JNI-7F52FF.svg?style=flat-square&logo=kotlin&logoColor=white)
 ![Core](https://img.shields.io/badge/core-Xray%20v26%20%2B%20libalan--oob-D4AF37.svg?style=flat-square)
-![License](https://img.shields.io/badge/license-MIT-green.svg?style=flat-square)
+![License](https://img.shields.io/badge/license-AGPL-3.0-green.svg?style=flat-square)
 
 [**دانلود فایل نصبی APK (Releases)**](../../releases) · [**نسخه ویندوز**](https://github.com/DrAlanK/Alan-RIP-Dpi-Windows) · [**گزارش باگ و پیشنهاد**](../../issues) · [**کانال تلگرام (@LabAlan)**](https://t.me/LabAlan)
 
@@ -45,7 +45,7 @@
 | **۴** | [ساخت از سورس](#sec-build) | پیش‌نیازهای Android SDK، کامپایل با Gradle و تولید خودکار هر ۴ خروجی APK |
 | **۵** | [پرسش‌های رایج و رفع مشکل](#sec-faq) | پنل مخفی سخت‌افزار، پیام Play Protect، بهینه‌سازی باتری و رفع اختلال DNS |
 | **۶** | [قدردانی و مشارکت‌کنندگان](#sec-ack) | تقدیر از همکاری‌های فنی و پروژه‌های زیرساختی متن‌باز |
-| **۷** | [مجوز انتشار و راه‌های ارتباطی](#sec-license) | قوانین کپی‌رایت، شرایط انتشار MIT، نسخه ویندوز و کانال رسمی تلگرام |
+| **۷** | [مجوز انتشار و راه‌های ارتباطی](#sec-license) | قوانین کپی‌رایت، شرایط انتشار AGPL-3.0، نسخه ویندوز و کانال رسمی تلگرام |
 
 </div>
 
@@ -206,7 +206,7 @@ cd Alan-RIP-Dpi-Android
 
 ## ۷. مجوز انتشار و راه‌های ارتباطی
 
-این نرم‌افزار تحت مجوز استاندارد **MIT License** منتشر شده است. استفاده، مطالعه، تغییر، ادغام و بازنشر کدهای این مخزن با حفظ اعلان کپی‌رایت و مجوز اصلی کاملاً آزاد است. متن کامل حقوقی مجوز در فایل [LICENSE](LICENSE) در ریشه مخزن قابل مشاهده است.
+این نرم‌افزار تحت مجوز استاندارد **GNU AGPL-3.0 License** منتشر شده است. استفاده، مطالعه، تغییر، ادغام و بازنشر کدهای این مخزن با حفظ اعلان کپی‌رایت و مجوز اصلی کاملاً آزاد است. متن کامل حقوقی مجوز در فایل [LICENSE](LICENSE) در ریشه مخزن قابل مشاهده است.
 
 **کانال رسمی اطلاع‌رسانی و نسخه‌های همراه:**
 - **کانال تلگرام:** **[@LabAlan](https://t.me/LabAlan)** (`https://t.me/LabAlan`)
@@ -220,6 +220,14 @@ cd Alan-RIP-Dpi-Android
 
 <div align="center">
 
-Copyright © 2026 DrAlanK (LabAlan) — Released under the MIT License.
+Copyright © 2026 DrAlanK (LabAlan) — Released under the GNU AGPL-3.0 License.
 
 </div>
+
+## License & Attribution Terms
+
+This repository is licensed under the **GNU Affero General Public License v3.0 (AGPL-3.0)** (see [`LICENSE`](LICENSE)) together with additional terms under **Section 7** in [`NOTICE`](NOTICE):
+
+- **Public Source (AGPL-3.0):** Any fork, client, bot, or network service using this code or its `VEC` methods must keep its complete source code public under `AGPL-3.0`.
+- **Distinct App Name (Section 7(e)):** Forks must use their own app name and package ID and must not brand themselves as `Alan-RIP-Dpi`.
+- **Core & VEC Attribution (Section 7(b) & 7(c)):** Reusing the Anti-DPI core or `VEC` methods requires preserving origin clarity and visible credit to **DrAlanK** with a link to this repository.
