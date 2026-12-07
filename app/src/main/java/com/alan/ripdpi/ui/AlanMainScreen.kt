@@ -495,7 +495,15 @@ fun AlanMainScreen(
                                 onDeleteSubscription = { idx -> controller.deleteSubscription(idx) },
                                 onQuickCloneCleanIp = { idx, count ->
                                     controller.quickCloneConfigWithCleanIps(idx, count)
-                                }
+                                },
+                                onUpsertSubscriptionsBatch = { rawUrls, title, ua ->
+                                    controller.upsertSubscriptionsBatch(rawUrls, title, ua)
+                                },
+                                onUpdateSubscription = { subId, title, url, ua, autoUpd, enabled ->
+                                    controller.updateSubscriptionItem(subId, title, url, ua, autoUpd, enabled)
+                                },
+                                onRefreshSubById = { subId -> controller.refreshSubscriptionById(subId) },
+                                onDeleteSubById = { subId -> controller.deleteSubscriptionById(subId) }
                             )
                             2 -> ScannerTabScreen(
                                 profiles = profiles,

@@ -50,6 +50,11 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Surface
 import androidx.compose.material3.rememberModalBottomSheetState
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.material.icons.outlined.Edit
+import androidx.compose.runtime.rememberCoroutineScope
+import kotlinx.coroutines.launch
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
@@ -112,7 +117,14 @@ fun ProfilesTabScreen(
     onRefreshSubscriptions: () -> Unit,
     onRefreshSingleSub: (String) -> Unit = { _ -> onRefreshSubscriptions() },
     onDeleteSubscription: (Int) -> Unit,
-    onQuickCloneCleanIp: (Int, Int) -> Unit = { _, _ -> }
+    onQuickCloneCleanIp: (Int, Int) -> Unit = { _, _ -> },
+    onUpsertSubscriptionsBatch: (rawUrls: String, title: String, userAgent: String) -> SubUpsertResult = { u, t, _ ->
+        onAddSubscription(u, t)
+        SubUpsertResult(addedCount = 1, summary = "اشتراک ثبت شد.")
+    },
+    onUpdateSubscription: (subId: String, title: String, url: String, userAgent: String, autoUpdate: Boolean, enabled: Boolean) -> SubUpsertResult = { _, _, _, _, _, _ -> SubUpsertResult() },
+    onRefreshSubById: (String) -> Unit = { _ -> onRefreshSubscriptions() },
+    onDeleteSubById: (String) -> Unit = {}
 ) {
     val p = LocalAlanPalette.current
     val context = LocalContext.current
@@ -675,9 +687,13 @@ fun ProfilesTabScreen(
             subscriptions = subscriptions,
             onDismiss = { showSubsSheet = false },
             onAdd = onAddSubscription,
+            onUpsertBatch = onUpsertSubscriptionsBatch,
+            onUpdateSub = onUpdateSubscription,
             onRefreshAll = onRefreshSubscriptions,
             onRefreshSingle = onRefreshSingleSub,
-            onDelete = onDeleteSubscription
+            onRefreshById = onRefreshSubById,
+            onDelete = onDeleteSubscription,
+            onDeleteById = onDeleteSubById
         )
     }
 
@@ -990,14 +1006,36 @@ fun SubscriptionManagerSheet(
     subscriptions: List<SubscriptionItem>,
     onDismiss: () -> Unit,
     onAdd: (url: String, title: String) -> Unit,
+    onUpsertBatch: (rawUrls: String, title: String, userAgent: String) -> SubUpsertResult = { u, t, _ ->
+        onAdd(u, t)
+        SubUpsertResult(addedCount = 1, summary = "اشتراک ثبت شد.")
+    },
+    onUpdateSub: (subId: String, title: String, url: String, userAgent: String, autoUpdate: Boolean, enabled: Boolean) -> SubUpsertResult = { _, _, _, _, _, _ -> SubUpsertResult() },
     onRefreshAll: () -> Unit,
     onRefreshSingle: (String) -> Unit = { _ -> onRefreshAll() },
-    onDelete: (Int) -> Unit
+    onRefreshById: (String) -> Unit = { _ -> onRefreshAll() },
+    onDelete: (Int) -> Unit,
+    onDeleteById: (String) -> Unit = {}
 ) {
     val p = LocalAlanPalette.current
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val listState = rememberLazyListState()
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+
     var subTitle by remember { mutableStateOf("") }
     var subUrl by remember { mutableStateOf("") }
+    var subUserAgent by remember { mutableStateOf("") }
+    var showAddAdvanced by remember { mutableStateOf(false) }
+    var feedbackMsg by remember { mutableStateOf("") }
+    var highlightedSubId by remember { mutableStateOf("") }
+    var editingSub by remember { mutableStateOf<SubscriptionItem?>(null) }
+
+    fun extractHostShort(url: String): String = try {
+        java.net.URI(url.trim()).host?.removePrefix("www.").orEmpty()
+    } catch (_: Throwable) {
+        ""
+    }
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -1008,100 +1046,345 @@ fun SubscriptionManagerSheet(
     ) {
         CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
             Column(
-                verticalArrangement = Arrangement.spacedBy(11.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
                 modifier = Modifier
                     .fillMaxWidth()
                     .navigationBarsPadding()
-                    .padding(horizontal = 18.dp, vertical = 10.dp)
+                    .padding(horizontal = 16.dp, vertical = 8.dp)
             ) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween,
                     modifier = Modifier.fillMaxWidth()
                 ) {
-                    Text(
-                        text = "مدیریت لینک‌های اشتراک (Sub)",
-                        color = p.textPrimary,
-                        fontWeight = FontWeight.ExtraBold,
-                        fontSize = 15.sp
-                    )
-                    Box(
-                        contentAlignment = Alignment.Center,
-                        modifier = Modifier
-                            .height(34.dp)
-                            .alanGlassCard(cornerRadius = 10.dp)
-                            .clickable { onRefreshAll() }
-                            .padding(horizontal = 12.dp)
-                    ) {
-                        Text("بروزرسانی همه", color = p.accentGold, fontWeight = FontWeight.Bold, fontSize = 11.5.sp)
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "مدیریت کامل اشتراک‌ها (Sub)",
+                            color = p.textPrimary,
+                            fontWeight = FontWeight.ExtraBold,
+                            fontSize = 14.5.sp
+                        )
+                        Text(
+                            text = "${subscriptions.size} اشتراک • نام آزاد، یکتاسازی هوشمند بر اساس لینک",
+                            color = p.textMuted,
+                            fontSize = 9.6.sp
+                        )
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier
+                                .height(33.dp)
+                                .alanGlassCard(cornerRadius = 10.dp)
+                                .alanSpringClickable {
+                                    onRefreshAll()
+                                    feedbackMsg = "بروزرسانی همه اشتراک‌های فعال آغاز شد..."
+                                }
+                                .padding(horizontal = 10.dp)
+                        ) {
+                            Text("بروزرسانی همه", color = p.accentGold, fontWeight = FontWeight.ExtraBold, fontSize = 11.sp)
+                        }
+                        AlanNeuIconButton(Icons.Outlined.Close, p.textSecondary, 33.dp, onClick = onDismiss)
                     }
                 }
 
-                AlanSheetTextField(
-                    label = "عنوان اشتراک (نام گروه)",
-                    value = subTitle,
-                    onValueChange = { subTitle = it },
-                    ltr = false
-                )
-                AlanSheetTextField(
-                    label = "لینک اشتراک (https://...)",
-                    value = subUrl,
-                    onValueChange = { subUrl = it },
-                    ltr = true
-                )
-
-                Box(
-                    contentAlignment = Alignment.Center,
+                // Add / Multi-Paste Subscription Box
+                Column(
+                    verticalArrangement = Arrangement.spacedBy(7.dp),
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(44.dp)
-                        .clip(RoundedCornerShape(12.dp))
-                        .background(p.accentGold)
-                        .clickable {
-                            if (subUrl.isNotBlank()) {
-                                onAdd(subUrl.trim(), subTitle.trim())
-                                subUrl = ""
-                                subTitle = ""
-                            }
-                        }
+                        .alanGlassCard(cornerRadius = 16.dp)
+                        .padding(11.dp)
                 ) {
-                    Text(
-                        text = "افزودن و دریافت کانفیگ‌های اشتراک",
-                        color = p.onAccent,
-                        fontWeight = FontWeight.ExtraBold,
-                        fontSize = 13.sp
+                    AlanSheetTextField(
+                        label = "نام دلخواه اشتراک (اختیاری — نام تکراری مجاز است)",
+                        value = subTitle,
+                        onValueChange = { subTitle = it },
+                        ltr = false
                     )
-                }
+                    AlanSheetTextField(
+                        label = "یک یا چند لینک اشتراک (هر لینک در یک خط)",
+                        value = subUrl,
+                        onValueChange = { subUrl = it },
+                        ltr = true,
+                        singleLine = false
+                    )
 
-                subscriptions.forEachIndexed { idx, sub ->
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.SpaceBetween,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(
+                            text = if (showAddAdvanced) "پنهان کردن User-Agent سفارشی" else "+ تنظیم User-Agent سفارشی",
+                            color = p.textSecondary,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 10.2.sp,
+                            modifier = Modifier.clickable { showAddAdvanced = !showAddAdvanced }
+                        )
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier
+                                .alanNeuInset(cornerRadius = 8.dp)
+                                .clickable {
+                                    val cm = context.getSystemService(android.content.Context.CLIPBOARD_SERVICE) as? android.content.ClipboardManager
+                                    val clip = cm?.primaryClip?.getItemAt(0)?.coerceToText(context)?.toString().orEmpty().trim()
+                                    if (clip.isNotBlank()) {
+                                        subUrl = clip
+                                        feedbackMsg = "لینک(ها) از کلیپ‌بورد پیست شد."
+                                    } else {
+                                        feedbackMsg = "کلیپ‌بورد خالی است."
+                                    }
+                                }
+                                .padding(horizontal = 9.dp, vertical = 4.dp)
+                        ) {
+                            Text("پیست از کلیپ‌بورد", color = p.emerald, fontWeight = FontWeight.Bold, fontSize = 10.sp)
+                        }
+                    }
+
+                    if (showAddAdvanced) {
+                        AlanSheetTextField(
+                            label = "User-Agent سفارشی (خالی = v2rayNG/1.8.38)",
+                            value = subUserAgent,
+                            onValueChange = { subUserAgent = it },
+                            ltr = true
+                        )
+                    }
+
+                    Box(
+                        contentAlignment = Alignment.Center,
                         modifier = Modifier
                             .fillMaxWidth()
-                            .alanNeuInset(cornerRadius = 13.dp)
-                            .padding(12.dp)
-                    ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(sub.title, color = p.textPrimary, fontWeight = FontWeight.Bold, fontSize = 12.5.sp)
-                            LtrContent {
-                                Text(
-                                    text = sub.url,
-                                    color = p.textMuted,
-                                    fontSize = 10.sp,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
+                            .height(41.dp)
+                            .alanInteractiveLiquidGlass(highlighted = true, cornerRadius = 12.dp, accentBorderColor = p.accentGold) {
+                                if (subUrl.isNotBlank()) {
+                                    val res = onUpsertBatch(subUrl.trim(), subTitle.trim(), subUserAgent.trim())
+                                    feedbackMsg = res.summary
+                                    if (res.targetSubId.isNotBlank()) {
+                                        highlightedSubId = res.targetSubId
+                                        scope.launch {
+                                            val targetIdx = subscriptions.indexOfFirst { it.id == res.targetSubId }
+                                            if (targetIdx >= 0) listState.animateScrollToItem(targetIdx)
+                                        }
+                                    }
+                                    if (res.addedCount > 0 || res.updatedCount > 0) {
+                                        subUrl = ""
+                                        subTitle = ""
+                                        subUserAgent = ""
+                                    }
+                                }
                             }
-                        }
-                        Spacer(Modifier.width(8.dp))
-                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                            SmallTactileActionBtn(Icons.Outlined.Refresh, p.emerald) { onRefreshSingle(sub.title) }
-                            SmallTactileActionBtn(Icons.Outlined.DeleteOutline, p.danger) { onDelete(idx) }
+                    ) {
+                        Text(
+                            text = "افزودن / به‌روزرسانی اشتراک",
+                            color = p.accentGold,
+                            fontWeight = FontWeight.ExtraBold,
+                            fontSize = 12.5.sp
+                        )
+                    }
+                }
+
+                if (feedbackMsg.isNotBlank()) {
+                    Text(
+                        text = feedbackMsg,
+                        color = p.emerald,
+                        fontWeight = FontWeight.SemiBold,
+                        fontSize = 11.sp
+                    )
+                }
+
+                // Scrollable Subscriptions List
+                LazyColumn(
+                    state = listState,
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                    contentPadding = PaddingValues(bottom = 18.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 310.dp)
+                ) {
+                    itemsIndexed(subscriptions, key = { idx, s -> "${s.id}-$idx" }) { idx, sub ->
+                        val isHighlighted = sub.id == highlightedSubId
+                        val hostPart = extractHostShort(sub.url)
+                        val titleDisplay = if (hostPart.isNotBlank()) "${sub.title}  ·  $hostPart" else sub.title
+
+                        Column(
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .then(
+                                    if (isHighlighted) Modifier.alanLiquidGlass(highlighted = true, cornerRadius = 14.dp, accentBorderColor = p.emerald)
+                                    else Modifier.alanNeuInset(cornerRadius = 14.dp, accented = sub.enabled)
+                                )
+                                .padding(11.dp)
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = titleDisplay,
+                                        color = if (!sub.enabled) p.textMuted else if (isHighlighted) p.emerald else p.textPrimary,
+                                        fontWeight = FontWeight.ExtraBold,
+                                        fontSize = 12.sp,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    LtrContent {
+                                        Text(
+                                            text = sub.url,
+                                            color = p.textMuted,
+                                            fontSize = 9.5.sp,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                    val meta = buildString {
+                                        if (sub.profileCount > 0) append("${sub.profileCount} کانفیگ")
+                                        if (sub.updatedAt.isNotBlank()) {
+                                            if (isNotEmpty()) append(" • ")
+                                            append("آپدیت: ${sub.updatedAt}")
+                                        }
+                                        if (!sub.enabled) append(" • غیرفعال")
+                                        if (!sub.autoUpdate) append(" • آپدیت دستی")
+                                        if (sub.userAgent.isNotBlank()) append(" • UA سفارشی")
+                                    }
+                                    if (meta.isNotBlank()) {
+                                        Text(meta, color = p.accentGold, fontSize = 9.3.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    }
+                                }
+                            }
+
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Box(
+                                    contentAlignment = Alignment.Center,
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .height(31.dp)
+                                        .alanGlassCard(cornerRadius = 9.dp)
+                                        .clickable { editingSub = sub }
+                                ) {
+                                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                        Icon(Icons.Outlined.Edit, null, tint = p.accentGold, modifier = Modifier.size(13.dp))
+                                        Text("ویرایش / تنظیمات", color = p.accentGold, fontWeight = FontWeight.Bold, fontSize = 10.sp)
+                                    }
+                                }
+                                SmallTactileActionBtn(Icons.Outlined.Refresh, p.emerald) {
+                                    onRefreshById(sub.id)
+                                    highlightedSubId = sub.id
+                                    feedbackMsg = "در حال بروزرسانی '${sub.title}'..."
+                                }
+                                SmallTactileActionBtn(Icons.Outlined.ContentCopy, p.textSecondary) {
+                                    copyPlainTextToClipboard(context, "SubURL", sub.url)
+                                    feedbackMsg = "لینک اشتراک کپی شد."
+                                }
+                                SmallTactileActionBtn(Icons.Outlined.DeleteOutline, p.danger) {
+                                    if (sub.id.isNotBlank()) onDeleteById(sub.id) else onDelete(idx)
+                                    feedbackMsg = "اشتراک '${sub.title}' حذف شد."
+                                }
+                            }
                         }
                     }
                 }
-                Spacer(Modifier.height(10.dp))
+            }
+        }
+    }
+
+    // Full Edit Subscription Dialog (Title, URL, User-Agent, Auto-Update, Enabled)
+    val editTarget = editingSub
+    if (editTarget != null) {
+        var edTitle by remember(editTarget.id) { mutableStateOf(editTarget.title) }
+        var edUrl by remember(editTarget.id) { mutableStateOf(editTarget.url) }
+        var edUa by remember(editTarget.id) { mutableStateOf(editTarget.userAgent) }
+        var edAutoUpdate by remember(editTarget.id) { mutableStateOf(editTarget.autoUpdate) }
+        var edEnabled by remember(editTarget.id) { mutableStateOf(editTarget.enabled) }
+
+        Dialog(onDismissRequest = { editingSub = null }) {
+            CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
+                Surface(
+                    shape = RoundedCornerShape(22.dp),
+                    color = p.surfaceBg,
+                    shadowElevation = 14.dp,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                        modifier = Modifier
+                            .padding(16.dp)
+                            .verticalScroll(rememberScrollState())
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text("ویرایش و تنظیمات اشتراک", color = p.accentGold, fontWeight = FontWeight.ExtraBold, fontSize = 13.5.sp)
+                            AlanNeuIconButton(Icons.Outlined.Close, p.textSecondary, 30.dp) { editingSub = null }
+                        }
+
+                        AlanSheetTextField("نام اشتراک (تکراری مجاز است)", edTitle, { edTitle = it }, ltr = false)
+                        AlanSheetTextField("لینک اشتراک (URL)", edUrl, { edUrl = it }, ltr = true)
+                        AlanSheetTextField("User-Agent سفارشی (خالی = پیش‌فرض)", edUa, { edUa = it }, ltr = true)
+
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .alanNeuInset(cornerRadius = 11.dp)
+                                .clickable { edEnabled = !edEnabled }
+                                .padding(horizontal = 11.dp, vertical = 8.dp)
+                        ) {
+                            Text("اشتراک فعال باشد", color = p.textPrimary, fontWeight = FontWeight.SemiBold, fontSize = 11.5.sp)
+                            AlanPillSwitch(checked = edEnabled, onCheckedChange = { edEnabled = it })
+                        }
+
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .alanNeuInset(cornerRadius = 11.dp)
+                                .clickable { edAutoUpdate = !edAutoUpdate }
+                                .padding(horizontal = 11.dp, vertical = 8.dp)
+                        ) {
+                            Text("بروزرسانی همراه با «بروزرسانی همه»", color = p.textPrimary, fontWeight = FontWeight.SemiBold, fontSize = 11.5.sp)
+                            AlanPillSwitch(checked = edAutoUpdate, onCheckedChange = { edAutoUpdate = it })
+                        }
+
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                            Box(
+                                contentAlignment = Alignment.Center,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(40.dp)
+                                    .alanGlassCard(cornerRadius = 11.dp)
+                                    .clickable { editingSub = null }
+                            ) {
+                                Text("انصراف", color = p.textSecondary, fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                            }
+                            Box(
+                                contentAlignment = Alignment.Center,
+                                modifier = Modifier
+                                    .weight(1.3f)
+                                    .height(40.dp)
+                                    .alanInteractiveLiquidGlass(highlighted = true, cornerRadius = 11.dp, accentBorderColor = p.emerald) {
+                                        val res = onUpdateSub(editTarget.id, edTitle, edUrl, edUa, edAutoUpdate, edEnabled)
+                                        feedbackMsg = res.summary
+                                        if (res.targetSubId.isNotBlank()) highlightedSubId = res.targetSubId
+                                        editingSub = null
+                                    }
+                            ) {
+                                Text("ذخیره تغییرات", color = p.emerald, fontWeight = FontWeight.ExtraBold, fontSize = 12.sp)
+                            }
+                        }
+                    }
+                }
             }
         }
     }

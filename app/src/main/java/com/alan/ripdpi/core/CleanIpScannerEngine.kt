@@ -363,11 +363,24 @@ class CleanIpScannerEngine(context: Context) {
 
         fun parsePortList(portsCsv: String): List<Int> {
             val out = LinkedHashSet<Int>()
-            portsCsv.split(",", ";", " ", "\n", "\t").forEach { tok ->
-                val v = tok.trim().toIntOrNull()
-                if (v != null && v in 1..65535) out.add(v)
+            portsCsv.split(",", ";", " ", "\n", "\t", "|").forEach { rawTok ->
+                val tok = rawTok.trim()
+                if (tok.isEmpty()) return@forEach
+                if (tok.contains("-")) {
+                    val parts = tok.split("-", limit = 2)
+                    val a = parts.getOrNull(0)?.trim()?.toIntOrNull()
+                    val b = parts.getOrNull(1)?.trim()?.toIntOrNull()
+                    if (a != null && b != null && a in 1..65535 && b in 1..65535) {
+                        val lo = minOf(a, b)
+                        val hi = maxOf(a, b)
+                        for (p in lo..hi) out.add(p)
+                    }
+                } else {
+                    val v = tok.toIntOrNull()
+                    if (v != null && v in 1..65535) out.add(v)
+                }
             }
-            return if (out.isEmpty()) listOf(443) else out.toList().take(12)
+            return if (out.isEmpty()) listOf(443) else out.toList()
         }
 
         val DEFAULT_CF_SUBNETS: List<String> = listOf(
@@ -1864,8 +1877,13 @@ class CleanIpScannerEngine(context: Context) {
 
         val remainingBudget = (effCandidates - candidates.size).coerceAtLeast(if (subnets.isNotEmpty() && candidates.isEmpty()) 80 else 0)
         if (subnets.isNotEmpty() && remainingBudget > 0) {
-            val perPortCount = (remainingBudget / portList.size).coerceIn(16, 200)
-            val sampled = sampleCandidateIps(subnets, perPortCount)
+            val ipsNeeded = when {
+                portList.size <= 1 -> remainingBudget.coerceIn(24, 220)
+                portList.size <= 6 -> (remainingBudget / portList.size).coerceIn(14, 90)
+                portList.size <= 20 -> (remainingBudget / portList.size).coerceIn(6, 28)
+                else -> 6
+            }
+            val sampled = sampleCandidateIps(subnets, ipsNeeded)
             for ((ip, cidr) in sampled) {
                 for (p in portList) {
                     if (seenCand.add("$ip:$p")) {

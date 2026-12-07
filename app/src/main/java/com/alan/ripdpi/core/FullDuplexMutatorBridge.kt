@@ -48,6 +48,8 @@ class FullDuplexMutatorBridge(
     private val verboseSessionLogs: Boolean = false,
     initialMethodLocked: Boolean = false,
     initialAlternateHosts: List<String> = emptyList(),
+    initialWarmPoolMode: String = "AUTO",
+    private val warmBudgetProvider: (() -> Int)? = null,
     private val protectSocket: ((Socket) -> Boolean)? = null,
     private val onLog: ((String) -> Unit)? = null
 ) {
@@ -63,8 +65,9 @@ class FullDuplexMutatorBridge(
         private const val HANDSHAKE_READ_TIMEOUT_MS = 4500
 
         // Warm Socket Pool parameters (event-driven replenishment -> zero idle battery!)
-        private const val WARM_POOL_TARGET = 3
-        private const val WARM_SOCKET_MAX_AGE_MS = 22_000L
+        private const val WARM_POOL_BASE = 2
+        private const val WARM_POOL_MAX = 4
+        private const val WARM_SOCKET_MAX_AGE_MS = 45_000L
         private const val DEAD_PATH_COOLDOWN_MS = 12_000L
 
         private val dohResolutionCache = ConcurrentHashMap<String, List<InetAddress>>()
@@ -193,6 +196,10 @@ class FullDuplexMutatorBridge(
     private val warmPool = ConcurrentLinkedQueue<WarmEntry>()
     private val warmReplenishing = AtomicBoolean(false)
     private val lastWarmReplenishMs = AtomicLong(0L)
+    private val warmPoolModeRef = AtomicReference(initialWarmPoolMode.trim().uppercase().ifBlank { "AUTO" })
+    private val screenInteractive = AtomicBoolean(true)
+    private val recentDemandsCount = AtomicInteger(0)
+    private val demandWindowStartMs = AtomicLong(SystemClock.elapsedRealtime())
     private val needsRace = AtomicBoolean(true)
     private val emaRttMs = AtomicInteger(220)
     private val deadPathCooldowns = ConcurrentHashMap<String, Long>()
@@ -285,6 +292,69 @@ class FullDuplexMutatorBridge(
         return true
     }
 
+    fun setWarmPoolMode(mode: String) {
+        val norm = mode.trim().uppercase().ifBlank { "AUTO" }
+        warmPoolModeRef.set(norm)
+        if (norm == "OFF") {
+            drainWarmPool()
+        } else if (running.get() && !socks5DynamicMode && screenInteractive.get()) {
+            scheduleWarmPoolReplenish()
+        }
+    }
+
+    fun setScreenInteractive(interactive: Boolean) {
+        val prev = screenInteractive.getAndSet(interactive)
+        if (!interactive) {
+            // Biggest battery win: empty warm pool immediately when screen turns off!
+            drainWarmPool()
+        } else if (!prev && running.get() && !socks5DynamicMode && computeEffectiveWarmTarget() > 0) {
+            scheduleWarmPoolReplenish()
+        }
+    }
+
+    fun performCoalescedMaintenance(): Int {
+        val cleaned = sweepDeadSockets()
+        if (!screenInteractive.get() || computeEffectiveWarmTarget() <= 0) {
+            drainWarmPool()
+        }
+        return cleaned
+    }
+
+    private fun recordConnectionDemand() {
+        val now = SystemClock.elapsedRealtime()
+        val winStart = demandWindowStartMs.get()
+        if (now - winStart > 20_000L) {
+            if (demandWindowStartMs.compareAndSet(winStart, now)) {
+                recentDemandsCount.set(1)
+                return
+            }
+        }
+        recentDemandsCount.incrementAndGet()
+    }
+
+    private fun computeEffectiveWarmTarget(): Int {
+        val mode = warmPoolModeRef.get()
+        if (mode == "OFF") return 0
+        if (!screenInteractive.get()) return 0
+
+        val now = SystemClock.elapsedRealtime()
+        val burst = if (now - demandWindowStartMs.get() <= 20_000L) recentDemandsCount.get() else 0
+        val demandTarget = when {
+            burst >= 8 -> WARM_POOL_MAX
+            burst >= 4 -> 3
+            else -> WARM_POOL_BASE
+        }
+
+        if (mode == "FAST") {
+            return demandTarget.coerceIn(WARM_POOL_BASE, WARM_POOL_MAX)
+        }
+
+        // AUTO mode: respect real Android power/battery/network budget
+        val budget = try { warmBudgetProvider?.invoke() ?: WARM_POOL_BASE } catch (_: Throwable) { WARM_POOL_BASE }
+        if (budget <= 0) return 0
+        return minOf(demandTarget, budget).coerceIn(0, WARM_POOL_MAX)
+    }
+
     private fun drainWarmPool() {
         while (true) {
             val e = warmPool.poll() ?: break
@@ -294,11 +364,17 @@ class FullDuplexMutatorBridge(
 
     private fun scheduleWarmPoolReplenish() {
         if (!running.get() || socks5DynamicMode) return
+        recordConnectionDemand()
         val cfg = routeRef.get()
         if (cfg.remoteHost.isBlank()) return
-        if (warmPool.size >= WARM_POOL_TARGET) return
+        val targetCap = computeEffectiveWarmTarget()
+        if (targetCap <= 0) {
+            drainWarmPool()
+            return
+        }
+        if (warmPool.size >= targetCap) return
         val nowMs = SystemClock.elapsedRealtime()
-        if (warmPool.isNotEmpty() && nowMs - lastWarmReplenishMs.get() < 2000L) return
+        if (warmPool.isNotEmpty() && nowMs - lastWarmReplenishMs.get() < 2500L) return
         if (!warmReplenishing.compareAndSet(false, true)) return
         lastWarmReplenishMs.set(nowMs)
 
@@ -315,7 +391,8 @@ class FullDuplexMutatorBridge(
                     }
                 }
 
-                val needed = (WARM_POOL_TARGET - warmPool.size).coerceIn(0, WARM_POOL_TARGET)
+                val liveCap = computeEffectiveWarmTarget()
+                val needed = (liveCap - warmPool.size).coerceIn(0, liveCap)
                 if (needed <= 0 || !running.get()) return@execute
 
                 val addrs = resolveAllTargetAddresses(cfg.remoteHost)
@@ -490,7 +567,7 @@ class FullDuplexMutatorBridge(
         boundPort = srv.localPort
         serverSocket = srv
         needsRace.set(true)
-        onLog?.invoke("[Bridge] Active 127.0.0.1:$boundPort (WarmPool=$WARM_POOL_TARGET, Racing=ON, RX=512KB, MSS=$TCP_MAXSEG_VALUE)")
+        onLog?.invoke("[Bridge] Active 127.0.0.1:$boundPort (WarmPool=${warmPoolModeRef.get()}(cap=${computeEffectiveWarmTarget()}), Racing=ON, RX=512KB, MSS=$TCP_MAXSEG_VALUE)")
         ioPool.execute { acceptLoop(srv) }
         if (!socks5DynamicMode && routeRef.get().remoteHost.isNotBlank()) {
             scheduleWarmPoolReplenish()

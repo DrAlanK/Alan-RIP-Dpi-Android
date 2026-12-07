@@ -167,7 +167,8 @@ data class EngineSettings(
     val customBlockedDomains: String = "",
     val deepLogEnabled: Boolean = false,
     val memoryAuditIntervalMin: Int = 20,
-    val methodLocked: Boolean = false
+    val methodLocked: Boolean = false,
+    val warmPoolMode: String = "AUTO"
 )
 
 data class VectorSpec(
@@ -206,7 +207,19 @@ data class SubscriptionItem(
     val id: String,
     val title: String,
     val url: String,
-    val updatedAt: String = ""
+    val updatedAt: String = "",
+    val urlNormalized: String = "",
+    val userAgent: String = "",
+    val autoUpdate: Boolean = true,
+    val enabled: Boolean = true,
+    val profileCount: Int = 0
+)
+
+data class SubUpsertResult(
+    val addedCount: Int = 0,
+    val updatedCount: Int = 0,
+    val targetSubId: String = "",
+    val summary: String = ""
 )
 
 data class CleanIpHit(
@@ -363,6 +376,21 @@ interface AlanEngineController {
     fun refreshSubscriptions()
     fun refreshSingleSubscription(groupTitle: String) { refreshSubscriptions() }
     fun deleteSubscription(index: Int)
+    fun upsertSubscriptionsBatch(
+        rawUrls: String,
+        title: String = "",
+        userAgent: String = ""
+    ): SubUpsertResult = SubUpsertResult()
+    fun updateSubscriptionItem(
+        subId: String,
+        title: String,
+        url: String,
+        userAgent: String = "",
+        autoUpdate: Boolean = true,
+        enabled: Boolean = true
+    ): SubUpsertResult = SubUpsertResult()
+    fun refreshSubscriptionById(subId: String) { refreshSubscriptions() }
+    fun deleteSubscriptionById(subId: String) {}
 
     fun updateSettings(newSettings: EngineSettings)
     fun updateSettings(patch: Map<String, Any>)

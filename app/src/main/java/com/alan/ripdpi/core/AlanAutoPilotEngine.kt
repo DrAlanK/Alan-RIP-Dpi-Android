@@ -1,5 +1,7 @@
 package com.alan.ripdpi.core
 
+import com.alan.ripdpi.ui.SubUpsertResult
+
 import com.alan.ripdpi.ui.CloudRepoSpeedRow
 import com.alan.ripdpi.ui.CloudRepoSpeedUiState
 
@@ -224,6 +226,7 @@ class AlanAutoPilotEngine private constructor(context: Context) : AlanEngineCont
 
 
     init {
+        ensurePowerStateReceiverRegistered()
         AlanCarrierMemory.init(appContext)
         loadPersistentData()
         scope.launch(Dispatchers.IO) {
@@ -241,7 +244,7 @@ class AlanAutoPilotEngine private constructor(context: Context) : AlanEngineCont
         startSelfHealingWatchdog()
         startMemoryLeakGuard()
         triggerInstantGeoLocationProbes(_profiles.value.filter { it.countryCode == "UN" }, allowMicroTunnelForCdn = false)
-        scope.launch { delay(250L); appendLog("[Alan-RIP-Dpi v2.3.0] Core Ready (${xrayCoreManager.getXrayVersion()})") }
+        scope.launch { delay(250L); appendLog("[Alan-RIP-Dpi v2.4.0] Core Ready (${xrayCoreManager.getXrayVersion()})") }
     }
 
     fun bindVpnPermissionRequester(requester: ((() -> Unit) -> Unit)?) {
@@ -411,6 +414,85 @@ class AlanAutoPilotEngine private constructor(context: Context) : AlanEngineCont
             connectionJob = scope.launch {
                 executeHuntBestAndConnect(gen)
             }
+        }
+    }
+
+    private var powerStateReceiverRegistered = false
+    private val powerStateReceiver = object : android.content.BroadcastReceiver() {
+        override fun onReceive(ctx: Context?, intent: android.content.Intent?) {
+            val action = intent?.action ?: return
+            when (action) {
+                android.content.Intent.ACTION_SCREEN_OFF -> {
+                    liveBridge?.setScreenInteractive(false)
+                }
+                android.content.Intent.ACTION_SCREEN_ON -> {
+                    liveBridge?.setScreenInteractive(true)
+                }
+                android.os.PowerManager.ACTION_POWER_SAVE_MODE_CHANGED -> {
+                    liveBridge?.performCoalescedMaintenance()
+                }
+            }
+        }
+    }
+
+    private fun ensurePowerStateReceiverRegistered() {
+        if (powerStateReceiverRegistered) return
+        try {
+            val filter = android.content.IntentFilter().apply {
+                addAction(android.content.Intent.ACTION_SCREEN_OFF)
+                addAction(android.content.Intent.ACTION_SCREEN_ON)
+                addAction(android.os.PowerManager.ACTION_POWER_SAVE_MODE_CHANGED)
+            }
+            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU) {
+                appContext.registerReceiver(powerStateReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
+            } else {
+                appContext.registerReceiver(powerStateReceiver, filter)
+            }
+            powerStateReceiverRegistered = true
+        } catch (_: Throwable) {
+        }
+    }
+
+    private fun computeAdaptiveWarmPoolBudget(): Int {
+        val mode = _settings.value.warmPoolMode.trim().uppercase(Locale.US)
+        if (mode == "OFF") return 0
+        if (mode == "FAST") return 4
+
+        try {
+            val pm = appContext.getSystemService(Context.POWER_SERVICE) as? android.os.PowerManager
+            if (pm != null) {
+                if (!pm.isInteractive) return 0
+                if (pm.isPowerSaveMode) return 0
+                if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.M && pm.isDeviceIdleMode) return 0
+            }
+
+            var isCharging = false
+            var batteryPct = 100
+            val battIntent = appContext.registerReceiver(null, android.content.IntentFilter(android.content.Intent.ACTION_BATTERY_CHANGED))
+            if (battIntent != null) {
+                val status = battIntent.getIntExtra(android.os.BatteryManager.EXTRA_STATUS, -1)
+                isCharging = status == android.os.BatteryManager.BATTERY_STATUS_CHARGING ||
+                    status == android.os.BatteryManager.BATTERY_STATUS_FULL
+                val lvl = battIntent.getIntExtra(android.os.BatteryManager.EXTRA_LEVEL, -1)
+                val scl = battIntent.getIntExtra(android.os.BatteryManager.EXTRA_SCALE, 100)
+                if (lvl >= 0 && scl > 0) batteryPct = (lvl * 100) / scl
+            }
+
+            if (!isCharging && batteryPct < 15) return 0
+
+            var isMetered = false
+            val cm = appContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? android.net.ConnectivityManager
+            if (cm != null) {
+                isMetered = cm.isActiveNetworkMetered
+            }
+
+            var budget = if (isCharging && !isMetered) 4 else if (!isMetered) 3 else 2
+            if (!isCharging && batteryPct < 20) {
+                budget = (budget / 2).coerceAtLeast(1)
+            }
+            return budget
+        } catch (_: Throwable) {
+            return 2
         }
     }
 
@@ -733,39 +815,244 @@ class AlanAutoPilotEngine private constructor(context: Context) : AlanEngineCont
         }
     }
 
-    override fun addSubscription(url: String, title: String) {
-        val cleanUrl = url.trim()
-        if (cleanUrl.isEmpty()) return
-        val hostPart = try {
-            java.net.URI(cleanUrl).host?.replace("www.", "")?.substringBefore(".")?.replaceFirstChar { it.uppercase() }.orEmpty()
-        } catch (_: Throwable) { "" }
+    private fun normalizeSubscriptionUrl(rawUrl: String): String {
+        val trimmed = rawUrl.trim()
+        if (trimmed.isEmpty()) return ""
+        return try {
+            val uri = java.net.URI(trimmed)
+            val scheme = (uri.scheme ?: "https").lowercase(Locale.US)
+            val host = (uri.host ?: "").lowercase(Locale.US)
+            if (host.isEmpty()) return trimmed.substringBefore("#").trimEnd('/')
 
-        var finalTitle = title.trim()
-        if (finalTitle.isEmpty() || finalTitle.equals("Imported Sub", true) || finalTitle.equals("Subscription", true)) {
-            finalTitle = if (hostPart.isNotEmpty()) "Sub-$hostPart-${_subscriptions.value.size + 1}" else "Sub-${_subscriptions.value.size + 1}"
+            // Remove default port (:443 for https, :80 for http)
+            val portPart = when {
+                uri.port == -1 -> ""
+                scheme == "https" && uri.port == 443 -> ""
+                scheme == "http" && uri.port == 80 -> ""
+                else -> ":${uri.port}"
+            }
+
+            // Preserve exact path case (subscription tokens are often case-sensitive!), strip trailing /
+            val rawPath = uri.rawPath.orEmpty()
+            val cleanPath = if (rawPath.length > 1) rawPath.trimEnd('/') else if (rawPath == "/") "" else rawPath
+
+            // Drop utm_* tracking params & sort remaining query params deterministically; drop #fragment
+            val rawQuery = uri.rawQuery.orEmpty()
+            val cleanQuery = if (rawQuery.isBlank()) {
+                ""
+            } else {
+                rawQuery.split("&")
+                    .map { it.trim() }
+                    .filter { it.isNotEmpty() }
+                    .filterNot { param ->
+                        val k = param.substringBefore("=").lowercase(Locale.US)
+                        k.startsWith("utm_")
+                    }
+                    .sorted()
+                    .joinToString("&")
+            }
+
+            buildString {
+                append(scheme).append("://").append(host).append(portPart).append(cleanPath)
+                if (cleanQuery.isNotEmpty()) append("?").append(cleanQuery)
+            }
+        } catch (_: Throwable) {
+            trimmed.substringBefore("#").trimEnd('/')
         }
-        val existingIdx = _subscriptions.value.indexOfFirst { it.url.equals(cleanUrl, ignoreCase = true) }
-        if (existingIdx >= 0) {
-            _subscriptions.update { list ->
-                list.mapIndexed { idx, s -> if (idx == existingIdx) s.copy(title = finalTitle) else s }
+    }
+
+    private fun extractSubHostLabel(rawUrl: String): String {
+        return try {
+            java.net.URI(rawUrl.trim()).host?.removePrefix("www.").orEmpty()
+        } catch (_: Throwable) {
+            ""
+        }
+    }
+
+    override fun addSubscription(url: String, title: String) {
+        upsertSubscriptionsBatch(url, title, "")
+    }
+
+    override fun upsertSubscriptionsBatch(
+        rawUrls: String,
+        title: String,
+        userAgent: String
+    ): SubUpsertResult {
+        val extractedUrls = rawUrls.lineSequence()
+            .flatMap { line -> line.split(" ", "\t", ",").asSequence() }
+            .map { it.trim() }
+            .filter { it.startsWith("http://", ignoreCase = true) || it.startsWith("https://", ignoreCase = true) }
+            .toList()
+
+        if (extractedUrls.isEmpty()) {
+            return SubUpsertResult(summary = "لینک اشتراک معتبری یافت نشد.")
+        }
+
+        val current = _subscriptions.value.toMutableList()
+        var addedCount = 0
+        var updatedCount = 0
+        var targetId = ""
+        val idsToRefresh = ArrayList<String>()
+        val cleanUa = userAgent.trim()
+
+        for (rawUrl in extractedUrls) {
+            val normUrl = normalizeSubscriptionUrl(rawUrl)
+            if (normUrl.isBlank()) continue
+            val hostLabel = extractSubHostLabel(rawUrl)
+            val shortHost = hostLabel.substringBefore(".").replaceFirstChar { it.uppercase() }
+
+            val existingIdx = current.indexOfFirst { sub ->
+                val subNorm = sub.urlNormalized.ifBlank { normalizeSubscriptionUrl(sub.url) }
+                subNorm == normUrl
             }
-        } else {
-            val conflictCount = _subscriptions.value.count { it.title.equals(finalTitle, ignoreCase = true) }
-            if (conflictCount > 0) {
-                finalTitle = "$finalTitle-${_subscriptions.value.size + 1}"
+
+            if (existingIdx >= 0) {
+                val old = current[existingIdx]
+                val keptTitle = if (extractedUrls.size == 1 && title.trim().isNotEmpty()) title.trim() else old.title
+                val keptUa = if (cleanUa.isNotEmpty()) cleanUa else old.userAgent
+                val refreshed = old.copy(
+                    title = keptTitle,
+                    url = rawUrl,
+                    urlNormalized = normUrl,
+                    userAgent = keptUa,
+                    updatedAt = nowTime()
+                )
+                current[existingIdx] = refreshed
+                updatedCount++
+                if (targetId.isEmpty()) targetId = refreshed.id
+                idsToRefresh.add(refreshed.id)
+            } else {
+                // Free duplicate titles allowed: NEVER force-rename user's chosen title!
+                val chosenTitle = title.trim().ifBlank {
+                    if (shortHost.isNotEmpty()) shortHost else "Subscription"
+                }
+                val newId = "sub-${System.currentTimeMillis()}-${addedCount + 1}"
+                val item = SubscriptionItem(
+                                id = newId,
+                                title = chosenTitle,
+                                url = rawUrl,
+                                updatedAt = nowTime(),
+                    urlNormalized = normUrl,
+                    userAgent = cleanUa,
+                    autoUpdate = true,
+                    enabled = true,
+                    profileCount = 0
+                )
+                current.add(item)
+                addedCount++
+                if (targetId.isEmpty()) targetId = newId
+                idsToRefresh.add(newId)
             }
-            val item = SubscriptionItem(
-                id = "sub-${System.currentTimeMillis()}",
+        }
+
+        _subscriptions.value = current
+        saveSubscriptionsToDisk()
+
+        val summary = when {
+            extractedUrls.size == 1 && updatedCount == 1 -> "این ساب قبلاً اضافه شده، به‌روزرسانی شد."
+            extractedUrls.size == 1 && addedCount == 1 -> "اشتراک اضافه شد؛ در حال دریافت کانفیگ‌ها..."
+            addedCount > 0 && updatedCount > 0 -> "$addedCount ساب اضافه شد، $updatedCount تا از قبل بود (به‌روزرسانی شد)."
+            addedCount > 0 -> "$addedCount ساب جدید اضافه شد؛ در حال دریافت..."
+            updatedCount > 0 -> "$updatedCount ساب از قبل موجود بود و به‌روزرسانی شد."
+            else -> "تغییری اعمال نشد."
+        }
+        appendLog("[Sub] $summary")
+
+        if (idsToRefresh.size == 1) {
+            refreshSubscriptionById(idsToRefresh.first())
+        } else if (idsToRefresh.isNotEmpty()) {
+            refreshSubscriptionsInternal(onlyGroupTitle = null, onlySubIds = idsToRefresh.toSet())
+        }
+
+        return SubUpsertResult(
+            addedCount = addedCount,
+            updatedCount = updatedCount,
+            targetSubId = targetId,
+            summary = summary
+        )
+    }
+
+    override fun updateSubscriptionItem(
+        subId: String,
+        title: String,
+        url: String,
+        userAgent: String,
+        autoUpdate: Boolean,
+        enabled: Boolean
+    ): SubUpsertResult {
+        val cleanUrl = url.trim()
+        if (cleanUrl.isEmpty()) return SubUpsertResult(summary = "لینک اشتراک نمی‌تواند خالی باشد.")
+        val normUrl = normalizeSubscriptionUrl(cleanUrl)
+        val current = _subscriptions.value.toMutableList()
+        val idx = current.indexOfFirst { it.id == subId }
+        if (idx < 0) return SubUpsertResult(summary = "اشتراک مورد نظر پیدا نشد.")
+
+        // Check if edited URL collides with ANOTHER existing subscription's normalized URL
+        val dupIdx = current.indexOfFirst { other ->
+            other.id != subId && other.urlNormalized.ifBlank { normalizeSubscriptionUrl(other.url) } == normUrl
+        }
+        val old = current[idx]
+        val finalTitle = title.trim().ifBlank { old.title.ifBlank { extractSubHostLabel(cleanUrl).ifBlank { "Subscription" } } }
+
+        if (dupIdx >= 0) {
+            val target = current[dupIdx].copy(
                 title = finalTitle,
                 url = cleanUrl,
+                urlNormalized = normUrl,
+                userAgent = userAgent.trim(),
+                autoUpdate = autoUpdate,
+                enabled = enabled,
                 updatedAt = nowTime()
             )
-            _subscriptions.value = _subscriptions.value + item
+            current[dupIdx] = target
+            current.removeAt(idx)
+            _subscriptions.value = current
+            saveSubscriptionsToDisk()
+            if (enabled) refreshSubscriptionById(target.id)
+            return SubUpsertResult(
+                updatedCount = 1,
+                targetSubId = target.id,
+                summary = "این لینک قبلاً در لیست بود؛ با ساب موجود ادغام و به‌روزرسانی شد."
+            )
         }
+
+        val updated = old.copy(
+            title = finalTitle,
+            url = cleanUrl,
+            urlNormalized = normUrl,
+            userAgent = userAgent.trim(),
+            autoUpdate = autoUpdate,
+            enabled = enabled,
+            updatedAt = nowTime()
+        )
+        current[idx] = updated
+        _subscriptions.value = current
         saveSubscriptionsToDisk()
-        appendLog("[Sub] اشتراک '$finalTitle' ثبت شد؛ در حال دریافت کانفیگ‌ها...")
-        refreshSingleSubscription(finalTitle)
+
+        // Update groupName on profiles if title changed and no other sub shares old title
+        if (!old.title.equals(finalTitle, ignoreCase = false)) {
+            val otherSharesOld = current.any { it.id != subId && it.title.equals(old.title, ignoreCase = true) }
+            if (!otherSharesOld) {
+                _profiles.update { list ->
+                    list.map { p -> if (p.groupName.equals(old.title, ignoreCase = true)) p.copy(groupName = finalTitle) else p }
+                }
+                saveRepositoryToDisk()
+            }
+        }
+        if (enabled) refreshSubscriptionById(subId)
+        appendLog("[Sub] تنظیمات اشتراک '$finalTitle' ذخیره شد.")
+        return SubUpsertResult(updatedCount = 1, targetSubId = subId, summary = "تنظیمات اشتراک ذخیره و به‌روزرسانی شد.")
     }
+
+    override fun refreshSubscriptionById(subId: String) {
+        refreshSubscriptionsInternal(onlyGroupTitle = null, onlySubIds = setOf(subId))
+    }
+
+    override fun deleteSubscriptionById(subId: String) {
+        val idx = _subscriptions.value.indexOfFirst { it.id == subId }
+        if (idx >= 0) deleteSubscription(idx)
+    }
+
 
 
 
@@ -777,25 +1064,16 @@ class AlanAutoPilotEngine private constructor(context: Context) : AlanEngineCont
         refreshSubscriptionsInternal(onlyGroupTitle = groupTitle.trim().takeIf { it.isNotEmpty() && it != "ALL" })
     }
 
-    private fun refreshSubscriptionsInternal(onlyGroupTitle: String?) {
-        // First disambiguate any duplicate subscription titles in _subscriptions so they NEVER overwrite each other!
+    private fun refreshSubscriptionsInternal(onlyGroupTitle: String?, onlySubIds: Set<String>? = null) {
         val rawSubs = _subscriptions.value
         if (rawSubs.isEmpty()) {
             appendLog("[Sub] هیچ لینک اشتراکی ثبت نشده است.")
             return
         }
-        val seenTitles = HashSet<String>()
-        val dedupedSubs = rawSubs.mapIndexed { idx, s ->
-            var t = s.title.trim().ifBlank { "Sub-${idx + 1}" }
-            if (t.equals("Imported Sub", true) && rawSubs.size > 1) {
-                val h = try { java.net.URI(s.url).host?.replace("www.", "")?.substringBefore(".").orEmpty() } catch (_: Throwable) { "" }
-                t = if (h.isNotEmpty()) "Sub-${idx + 1} ($h)" else "Sub-${idx + 1}"
-            }
-            if (!seenTitles.add(t.lowercase(Locale.ROOT))) {
-                t = "$t-${idx + 1}"
-                seenTitles.add(t.lowercase(Locale.ROOT))
-            }
-            s.copy(title = t)
+        // Keep user titles completely free; ensure urlNormalized is populated for every record
+        val dedupedSubs = rawSubs.map { s ->
+            val norm = s.urlNormalized.ifBlank { normalizeSubscriptionUrl(s.url) }
+            s.copy(urlNormalized = norm)
         }
         _subscriptions.value = dedupedSubs
 
@@ -805,8 +1083,14 @@ class AlanAutoPilotEngine private constructor(context: Context) : AlanEngineCont
             val updatedSubs = dedupedSubs.toMutableList()
 
             for ((sIdx, sub) in dedupedSubs.withIndex()) {
-                val grpTitle = sub.title.trim()
-                if (onlyGroupTitle != null && !grpTitle.equals(onlyGroupTitle, ignoreCase = true)) {
+                val grpTitle = sub.title.trim().ifBlank { "Subscription" }
+                if (onlySubIds != null && sub.id !in onlySubIds) {
+                    continue
+                }
+                if (onlySubIds == null && onlyGroupTitle != null && !grpTitle.equals(onlyGroupTitle, ignoreCase = true)) {
+                    continue
+                }
+                if (onlySubIds == null && onlyGroupTitle == null && (!sub.enabled || !sub.autoUpdate)) {
                     continue
                 }
                 try {
@@ -834,7 +1118,7 @@ class AlanAutoPilotEngine private constructor(context: Context) : AlanEngineCont
                     }
                     val req = Request.Builder()
                         .url(sub.url)
-                        .header("User-Agent", "v2rayNG/1.8.38")
+                        .header("User-Agent", sub.userAgent.trim().ifBlank { "v2rayNG/1.8.38" })
                         .header("Accept", "*/*")
                         .get()
                         .build()
@@ -883,7 +1167,7 @@ class AlanAutoPilotEngine private constructor(context: Context) : AlanEngineCont
                             }
 
                             totalFetched += parsedGroupItems.size
-                            updatedSubs[sIdx] = sub.copy(updatedAt = nowTime())
+                            updatedSubs[sIdx] = sub.copy(updatedAt = nowTime(), profileCount = parsedGroupItems.size)
                             appendLog("[Sub] اشتراک '$grpTitle' بروزرسانی شد: ${parsedGroupItems.size} کانفیگ در گروه '$grpTitle' قرار گرفت.")
                         }
                     }
@@ -907,8 +1191,11 @@ class AlanAutoPilotEngine private constructor(context: Context) : AlanEngineCont
         if (index !in current.indices) return
         val removed = current.removeAt(index)
         _subscriptions.value = current
-        _profiles.update { list ->
-            list.filterNot { it.groupName.equals(removed.title.trim(), ignoreCase = true) }
+        val otherSubSharesTitle = current.any { it.title.trim().equals(removed.title.trim(), ignoreCase = true) }
+        if (!otherSubSharesTitle) {
+            _profiles.update { list ->
+                list.filterNot { it.groupName.equals(removed.title.trim(), ignoreCase = true) }
+            }
         }
         saveSubscriptionsToDisk()
         saveRepositoryToDisk()
@@ -1081,6 +1368,11 @@ class AlanAutoPilotEngine private constructor(context: Context) : AlanEngineCont
                         engineMode = if (lockNow) "manual_lock" else if (cur.engineMode == "manual_lock") "auto_hybrid" else cur.engineMode
                     )
                     liveBridge?.setMethodLocked(lockNow)
+                }
+                "warmPoolMode" -> {
+                    val wm = v.toString().trim().uppercase(Locale.US).takeIf { it in setOf("AUTO", "FAST", "OFF") } ?: "AUTO"
+                    cur = cur.copy(warmPoolMode = wm)
+                    liveBridge?.setWarmPoolMode(wm)
                 }
                 "methodLocked" -> {
                     val lk = v as? Boolean ?: cur.methodLocked
@@ -4139,6 +4431,8 @@ class AlanAutoPilotEngine private constructor(context: Context) : AlanEngineCont
                     cleanIpEngine.getCachedHits().take(2).forEach { add(it.ip) }
                 }
             },
+            initialWarmPoolMode = _settings.value.warmPoolMode,
+            warmBudgetProvider = { computeAdaptiveWarmPoolBudget() },
             protectSocket = { sock -> AlanVpnService.protectRawSocket(sock) },
             onLog = { m -> appendLog(m) }
         )
@@ -5500,6 +5794,7 @@ class AlanAutoPilotEngine private constructor(context: Context) : AlanEngineCont
                         deepLogEnabled = j.optBoolean("deepLogEnabled", false),
                         memoryAuditIntervalMin = j.optInt("memoryAuditIntervalMin", 20),
                         methodLocked = j.optBoolean("methodLocked", false),
+                        warmPoolMode = j.optString("warmPoolMode", "AUTO"),
                         preferredAutoCountry = j.optString("preferredAutoCountry", "AUTO"),
                         preferredAutoTransport = j.optString("preferredAutoTransport", "ALL"),
                         autoRenameOnScan = j.optBoolean("autoRenameOnScan", true)
@@ -5527,8 +5822,13 @@ class AlanAutoPilotEngine private constructor(context: Context) : AlanEngineCont
                                     id = o.optString("id", "sub-$i"),
                                     title = o.optString("title", "Subscription"),
                                     url = url,
-                                    updatedAt = o.optString("updatedAt", "")
-                                )
+                                    updatedAt = o.optString("updatedAt", ""),
+                                urlNormalized = o.optString("urlNormalized", "").ifBlank { normalizeSubscriptionUrl(o.optString("url", "")) },
+                                userAgent = o.optString("userAgent", ""),
+                                autoUpdate = o.optBoolean("autoUpdate", true),
+                                enabled = o.optBoolean("enabled", true),
+                                profileCount = o.optInt("profileCount", 0)
+                            )
                             )
                         }
                     }
@@ -5674,6 +5974,7 @@ class AlanAutoPilotEngine private constructor(context: Context) : AlanEngineCont
                     put("deepLogEnabled", s.deepLogEnabled)
                     put("memoryAuditIntervalMin", s.memoryAuditIntervalMin)
                     put("methodLocked", s.methodLocked)
+                    put("warmPoolMode", s.warmPoolMode)
                     put("autoMethodStatus", _autoMethodStatus.value)
                     put("bridgePort", configuredBridgePort)
                     put("selectedProfileUid", _profiles.value.getOrNull(_selectedIndex.value)?.uid ?: selectedProfileUidPersist)
@@ -5741,6 +6042,11 @@ class AlanAutoPilotEngine private constructor(context: Context) : AlanEngineCont
                             put("title", sub.title)
                             put("url", sub.url)
                             put("updatedAt", sub.updatedAt)
+                            put("urlNormalized", sub.urlNormalized.ifBlank { normalizeSubscriptionUrl(sub.url) })
+                            put("userAgent", sub.userAgent)
+                            put("autoUpdate", sub.autoUpdate)
+                            put("enabled", sub.enabled)
+                            put("profileCount", sub.profileCount)
                         }
                     )
                 }
@@ -5846,7 +6152,7 @@ class AlanAutoPilotEngine private constructor(context: Context) : AlanEngineCont
                 }
             }
             val freedPool = FullDuplexMutatorBridge.trimGlobalCaches()
-            val sweptSockets = try { liveBridge?.sweepDeadSockets() ?: 0 } catch (_: Throwable) { 0 }
+            val sweptSockets = try { liveBridge?.performCoalescedMaintenance() ?: 0 } catch (_: Throwable) { 0 }
 
             val after = AlanHardwareProfiler.captureSnapshot(appContext, liveBridge?.activeSessionCount ?: 0)
             val didTrim = trimmedLogs > 0 || freedPool > 0 || sweptSockets > 0
@@ -6199,7 +6505,7 @@ class AlanAutoPilotEngine private constructor(context: Context) : AlanEngineCont
 
     override fun clearDnsCache(): Int {
         val clearedBridge = FullDuplexMutatorBridge.clearDnsCache()
-        val swept = try { liveBridge?.sweepDeadSockets() ?: 0 } catch (_: Throwable) { 0 }
+        val swept = try { liveBridge?.performCoalescedMaintenance() ?: 0 } catch (_: Throwable) { 0 }
         try {
             // Clear JVM InetAddress cache hints if accessible without reflection warnings
             System.setProperty("networkaddress.cache.ttl", "30")

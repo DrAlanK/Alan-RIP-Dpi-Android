@@ -577,6 +577,70 @@ fun XraySettingsScreen(
                 AlanSheetTextField("تعداد هم‌زمانی Mux", muxText, { muxText = it.filter(Char::isDigit) }, ltr = true, numeric = true)
             }
 
+            Column(
+                verticalArrangement = Arrangement.spacedBy(7.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .alanNeuInset(cornerRadius = 14.dp)
+                    .padding(11.dp)
+            ) {
+                val curWarm = settings.warmPoolMode.uppercase(Locale.US).ifBlank { "AUTO" }
+                Text(
+                    text = "آمادگی اتصال (Connection Pre-Warm)",
+                    color = p.accentGold,
+                    fontWeight = FontWeight.ExtraBold,
+                    fontSize = 12.sp
+                )
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    listOf(
+                        "AUTO" to "خودکار",
+                        "FAST" to "سریع",
+                        "OFF" to "خاموش"
+                    ).forEach { (wKey, wLabel) ->
+                        val isSel = curWarm == wKey
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(35.dp)
+                                .then(
+                                    if (isSel) Modifier.alanInteractiveLiquidGlass(
+                                        highlighted = true,
+                                        cornerRadius = 10.dp,
+                                        accentBorderColor = if (wKey == "FAST") p.accentGold else p.emerald
+                                    ) {
+                                        onPatchSettings(mapOf("warmPoolMode" to wKey))
+                                    } else Modifier
+                                        .alanGlassCard(cornerRadius = 10.dp)
+                                        .alanSpringClickable {
+                                            onPatchSettings(mapOf("warmPoolMode" to wKey))
+                                        }
+                                )
+                        ) {
+                            Text(
+                                text = wLabel,
+                                color = if (isSel) (if (wKey == "FAST") p.accentGold else p.emerald) else p.textSecondary,
+                                fontWeight = if (isSel) FontWeight.ExtraBold else FontWeight.SemiBold,
+                                fontSize = 11.2.sp
+                            )
+                        }
+                    }
+                }
+                val warmHint = when (curWarm) {
+                    "FAST" -> "همیشه فعال هنگام روشن بودن صفحه — اتصال سریع‌تر، مصرف باتری بیشتر"
+                    "OFF" -> "کاملاً غیرفعال — اولویت حداکثری با صرفه‌جویی در باتری"
+                    else -> "پیشنهادی: تنظیم هوشمند بر اساس شارژ، وای‌فای، ذخیره باتری و خاموشی خودکار هنگام قفل صفحه"
+                }
+                Text(
+                    text = warmHint,
+                    color = p.textMuted,
+                    fontSize = 10.sp
+                )
+            }
+
             RoutingAndDnsSettingsSection(
             settings = settings,
             onPatchSettings = onPatchSettings,
@@ -1212,6 +1276,101 @@ fun PerAppProxySplitTunnelDialog(
                             fontSize = 11.sp
                         )
                         AlanPillSwitch(checked = showSystemApps, onCheckedChange = { showSystemApps = it })
+                    }
+
+                    val clipCtx = LocalContext.current
+                    var v2rayPasteFeedback by remember { mutableStateOf("") }
+
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier
+                                .weight(1.35f)
+                                .height(35.dp)
+                                .alanInteractiveLiquidGlass(highlighted = true, cornerRadius = 10.dp, accentBorderColor = p.emerald) {
+                                    val cm = clipCtx.getSystemService(android.content.Context.CLIPBOARD_SERVICE) as? android.content.ClipboardManager
+                                    val rawClip = cm?.primaryClip?.getItemAt(0)?.coerceToText(clipCtx)?.toString().orEmpty()
+                                    val lines = rawClip.lineSequence()
+                                        .map { it.trim() }
+                                        .filter { it.isNotEmpty() }
+                                        .toList()
+                                    if (lines.isEmpty()) {
+                                        v2rayPasteFeedback = "کلیپ‌بورد خالی است."
+                                    } else {
+                                        var startIdx = 0
+                                        val firstLow = lines[0].lowercase(Locale.US)
+                                        if (firstLow == "true" || firstLow == "false") {
+                                            mode = if (firstLow == "true") "EXCLUDE" else "INCLUDE"
+                                            startIdx = 1
+                                        } else if (mode == "ALL") {
+                                            mode = "EXCLUDE"
+                                        }
+                                        val parsedPkgs = lines.drop(startIdx)
+                                            .flatMap { it.split(",", " ", "\t") }
+                                            .map { it.trim() }
+                                            .filter { it.contains(".") && !it.contains("://") }
+                                            .toSet()
+                                        if (parsedPkgs.isEmpty()) {
+                                            v2rayPasteFeedback = "پکیج معتبری در متن کلیپ‌بورد پیدا نشد."
+                                        } else {
+                                            selectedSet = parsedPkgs
+                                            val installedNames = installedApps.map { it.packageName }.toSet()
+                                            val matchedCount = parsedPkgs.count { it in installedNames }
+                                            val modeFa = if (mode == "EXCLUDE") "عبور مستقیم" else "فقط انتخابی‌ها"
+                                            v2rayPasteFeedback = "✅ ${parsedPkgs.size} پکیج وارد شد ($matchedCount نصب‌شده روی گوشی) • حالت: $modeFa"
+                                        }
+                                    }
+                                }
+                        ) {
+                            Text("پیست v2rayNG", color = p.emerald, fontWeight = FontWeight.ExtraBold, fontSize = 10.5.sp)
+                        }
+
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(35.dp)
+                                .alanGlassCard(cornerRadius = 10.dp)
+                                .alanSpringClickable {
+                                    val isBypass = mode == "EXCLUDE"
+                                    val payload = buildString {
+                                        append(if (isBypass) "true" else "false")
+                                        selectedSet.sorted().forEach { pkg ->
+                                            append('\n').append(pkg)
+                                        }
+                                    }
+                                    copyPlainTextToClipboard(clipCtx, "PerAppProxy", payload)
+                                    v2rayPasteFeedback = "📋 لیست ${selectedSet.size} برنامه با فرمت v2rayNG کپی شد."
+                                }
+                        ) {
+                            Text("کپی لیست", color = p.accentGold, fontWeight = FontWeight.ExtraBold, fontSize = 10.5.sp)
+                        }
+
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier
+                                .weight(0.75f)
+                                .height(35.dp)
+                                .alanNeuInset(cornerRadius = 10.dp)
+                                .alanSpringClickable {
+                                    selectedSet = emptySet()
+                                    v2rayPasteFeedback = "انتخاب‌ها پاک شد."
+                                }
+                        ) {
+                            Text("پاکسازی", color = p.danger, fontWeight = FontWeight.Bold, fontSize = 10.2.sp)
+                        }
+                    }
+
+                    if (v2rayPasteFeedback.isNotBlank()) {
+                        Text(
+                            text = v2rayPasteFeedback,
+                            color = p.emerald,
+                            fontWeight = FontWeight.SemiBold,
+                            fontSize = 10.2.sp
+                        )
                     }
 
                     AlanSheetTextField(

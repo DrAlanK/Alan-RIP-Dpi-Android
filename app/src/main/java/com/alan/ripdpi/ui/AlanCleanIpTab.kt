@@ -447,23 +447,23 @@ fun CleanIpScannerScreen(
                         horizontalArrangement = Arrangement.SpaceBetween,
                         modifier = Modifier
                             .weight(1f)
-                            .height(42.dp)
+                            .heightIn(min = 56.dp)
                             .alanInteractiveLiquidGlass(
                                 highlighted = true,
-                                cornerRadius = 12.dp,
+                                cornerRadius = 13.dp,
                                 accentBorderColor = p.accentGold
                             ) {
                                 showDatacenterPicker = true
                             }
-                            .padding(horizontal = 11.dp)
+                            .padding(horizontal = 12.dp, vertical = 8.dp)
                     ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text("دیتاسنتر / منبع رنج IP", color = p.textMuted, fontSize = 9.sp)
+                        Column(verticalArrangement = Arrangement.spacedBy(2.dp), modifier = Modifier.weight(1f)) {
+                            Text("دیتاسنتر / منبع رنج IP", color = p.textMuted, fontSize = 9.5.sp)
                             Text(
                                 text = CleanIpScannerEngine.datacenterDisplayName(selectedPlatform),
                                 color = p.accentGold,
                                 fontWeight = FontWeight.ExtraBold,
-                                fontSize = 11.5.sp,
+                                fontSize = 12.sp,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis
                             )
@@ -647,92 +647,25 @@ fun CleanIpScannerScreen(
                 }
 
                 // Collapsible Pro Tuning: Workers / Timeout / Probes / Delay / Ports / SNI
-                if (showAdvancedTuning) {
-                    Column(
-                        verticalArrangement = Arrangement.spacedBy(7.dp),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .alanNeuInset(cornerRadius = 13.dp)
-                            .padding(10.dp)
-                    ) {
-                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
-                            AlanSheetTextField(
-                                label = "Worker (تعداد)",
-                                value = workersText,
-                                onValueChange = { workersText = it.filter(Char::isDigit).take(2) },
-                                ltr = true,
-                                modifier = Modifier.weight(1f)
-                            )
-                            AlanSheetTextField(
-                                label = "Timeout (ms)",
-                                value = timeoutMsText,
-                                onValueChange = { timeoutMsText = it.filter(Char::isDigit).take(4) },
-                                ltr = true,
-                                modifier = Modifier.weight(1f)
-                            )
-                        }
-                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
-                            AlanSheetTextField(
-                                label = "تعداد Probe (1-5)",
-                                value = probeCountText,
-                                onValueChange = { probeCountText = it.filter(Char::isDigit).take(1) },
-                                ltr = true,
-                                modifier = Modifier.weight(1f)
-                            )
-                            AlanSheetTextField(
-                                label = "تاخیر Delay (ms)",
-                                value = delayMsText,
-                                onValueChange = { delayMsText = it.filter(Char::isDigit).take(4) },
-                                ltr = true,
-                                modifier = Modifier.weight(1f)
-                            )
-                            AlanSheetTextField(
-                                label = "حداکثر نتیجه",
-                                value = maxHitsText,
-                                onValueChange = { maxHitsText = it.filter(Char::isDigit).take(2) },
-                                ltr = true,
-                                modifier = Modifier.weight(0.85f)
-                            )
-                        }
-                        AlanSheetTextField(
-                            label = "پورت‌ها (مثلاً 443,8443,2053)",
-                            value = portsCsvText,
-                            onValueChange = { portsCsvText = it },
-                            ltr = true
-                        )
-                        Row(
-                            horizontalArrangement = Arrangement.spacedBy(5.dp),
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .horizontalScroll(rememberScrollState())
-                        ) {
-                            listOf(
-                                "443" to "443",
-                                "443,8443,2053" to "TLS سریع",
-                                "443,2053,2083,2087,2096,8443" to "همه TLS",
-                                "80,8080,8880,2052,2082,2086" to "HTTP",
-                                "443,80,8443,2096" to "ترکیبی"
-                            ).forEach { (pVal, pLabel) ->
-                                val activeP = portsCsvText.trim() == pVal
-                                Box(
-                                    contentAlignment = Alignment.Center,
-                                    modifier = Modifier
-                                        .height(25.dp)
-                                        .then(if (activeP) Modifier.alanNeuInset(cornerRadius = 8.dp, accented = true) else Modifier.alanGlassCard(cornerRadius = 8.dp))
-                                        .clickable { portsCsvText = pVal }
-                                        .padding(horizontal = 8.dp)
-                                ) {
-                                    Text(pLabel, color = if (activeP) p.emerald else p.textMuted, fontWeight = FontWeight.Bold, fontSize = 9.5.sp)
-                                }
-                            }
-                        }
-                        AlanSheetTextField(
-                            label = "SNI / Host تست (اختیاری — خالی = خودکار)",
-                            value = customSniText,
-                            onValueChange = { customSniText = it },
-                            ltr = true
-                        )
-                    }
+                val parsedPortCount = remember(portsCsvText) { CleanIpScannerEngine.parsePortList(portsCsvText).size }
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .alanNeuInset(cornerRadius = 10.dp)
+                        .clickable { showAdvancedTuning = true }
+                        .padding(horizontal = 10.dp, vertical = 6.dp)
+                ) {
+                    Text(
+                        text = "تنظیمات: ${workersText.ifBlank { "18" }} وورکر • ${timeoutMsText.ifBlank { "1800" }}ms • ${probeCountText.ifBlank { "2" }} پروب • $parsedPortCount پورت",
+                        color = p.textSecondary,
+                        fontSize = 9.8.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f)
+                    )
+                    Text("ویرایش", color = p.accentGold, fontWeight = FontWeight.ExtraBold, fontSize = 10.sp)
                 }
 
                 if (cleanIpState.isRunning) {
@@ -974,6 +907,162 @@ fun CleanIpScannerScreen(
             }
 
             // Datacenter Dropdown Modal (Populated dynamically from GitHub Raw [TAG] blocks!)
+            // Scrollable Advanced Scanner Tuning Dialog (Unlimited Ports, Port Ranges, Workers, Timeout, Probes, Delay, SNI)
+            if (showAdvancedTuning) {
+                val livePortsCount = remember(portsCsvText) { CleanIpScannerEngine.parsePortList(portsCsvText).size }
+                Dialog(onDismissRequest = { showAdvancedTuning = false }) {
+                    CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
+                        Surface(
+                            shape = RoundedCornerShape(24.dp),
+                            color = p.surfaceBg,
+                            shadowElevation = 16.dp,
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Column(
+                                verticalArrangement = Arrangement.spacedBy(10.dp),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(max = 560.dp)
+                                    .verticalScroll(rememberScrollState())
+                                    .padding(16.dp)
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Text(
+                                        text = "تنظیمات پیشرفته اسکنر و پورت‌ها",
+                                        color = p.accentGold,
+                                        fontWeight = FontWeight.ExtraBold,
+                                        fontSize = 13.5.sp
+                                    )
+                                    AlanNeuIconButton(Icons.Outlined.Close, p.textSecondary, 30.dp) {
+                                        showAdvancedTuning = false
+                                    }
+                                }
+
+                                Row(horizontalArrangement = Arrangement.spacedBy(7.dp), modifier = Modifier.fillMaxWidth()) {
+                                    AlanSheetTextField(
+                                        label = "تعداد Worker",
+                                        value = workersText,
+                                        onValueChange = { workersText = it.filter(Char::isDigit).take(2) },
+                                        ltr = true,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    AlanSheetTextField(
+                                        label = "Timeout (ms)",
+                                        value = timeoutMsText,
+                                        onValueChange = { timeoutMsText = it.filter(Char::isDigit).take(4) },
+                                        ltr = true,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                }
+
+                                Row(horizontalArrangement = Arrangement.spacedBy(7.dp), modifier = Modifier.fillMaxWidth()) {
+                                    AlanSheetTextField(
+                                        label = "تعداد Probe (1-5)",
+                                        value = probeCountText,
+                                        onValueChange = { probeCountText = it.filter(Char::isDigit).take(1) },
+                                        ltr = true,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    AlanSheetTextField(
+                                        label = "تاخیر Delay (ms)",
+                                        value = delayMsText,
+                                        onValueChange = { delayMsText = it.filter(Char::isDigit).take(4) },
+                                        ltr = true,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    AlanSheetTextField(
+                                        label = "حداکثر نتیجه",
+                                        value = maxHitsText,
+                                        onValueChange = { maxHitsText = it.filter(Char::isDigit).take(2) },
+                                        ltr = true,
+                                        modifier = Modifier.weight(0.9f)
+                                    )
+                                }
+
+                                Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        modifier = Modifier.fillMaxWidth()
+                                    ) {
+                                        Text(
+                                            text = "پورت‌های هدف (بدون محدودیت تعداد + رنج مثل 8000-8020)",
+                                            color = p.textPrimary,
+                                            fontWeight = FontWeight.Bold,
+                                            fontSize = 10.5.sp,
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                        Text(
+                                            text = "$livePortsCount پورت",
+                                            color = p.emerald,
+                                            fontWeight = FontWeight.ExtraBold,
+                                            fontSize = 10.5.sp
+                                        )
+                                    }
+                                    AlanSheetTextField(
+                                        label = "مثال: 443,8443,2053,2083,2087,2096,8000-8010",
+                                        value = portsCsvText,
+                                        onValueChange = { portsCsvText = it },
+                                        ltr = true,
+                                        singleLine = false
+                                    )
+                                }
+
+                                Row(
+                                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .horizontalScroll(rememberScrollState())
+                                ) {
+                                    listOf(
+                                        "443" to "443",
+                                        "443,8443,2053" to "TLS سریع",
+                                        "443,2053,2083,2087,2096,8443" to "همه TLS",
+                                        "80,8080,8880,2052,2082,2086,2095" to "همه HTTP",
+                                        "443,80,8080,8443,2052,2053,2082,2083,2086,2087,2095,2096,8880" to "هر ۱۳ پورت CF"
+                                    ).forEach { (pVal, pLabel) ->
+                                        val activeP = portsCsvText.trim() == pVal
+                                        Box(
+                                            contentAlignment = Alignment.Center,
+                                            modifier = Modifier
+                                                .height(28.dp)
+                                                .then(if (activeP) Modifier.alanNeuInset(cornerRadius = 8.dp, accented = true) else Modifier.alanGlassCard(cornerRadius = 8.dp))
+                                                .clickable { portsCsvText = pVal }
+                                                .padding(horizontal = 9.dp)
+                                        ) {
+                                            Text(pLabel, color = if (activeP) p.emerald else p.textMuted, fontWeight = FontWeight.Bold, fontSize = 9.8.sp)
+                                        }
+                                    }
+                                }
+
+                                AlanSheetTextField(
+                                    label = "SNI / Host تست (اختیاری — خالی = خودکار)",
+                                    value = customSniText,
+                                    onValueChange = { customSniText = it },
+                                    ltr = true
+                                )
+
+                                Box(
+                                    contentAlignment = Alignment.Center,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(42.dp)
+                                        .alanInteractiveLiquidGlass(highlighted = true, cornerRadius = 12.dp, accentBorderColor = p.emerald) {
+                                            showAdvancedTuning = false
+                                        }
+                                ) {
+                                    Text("تایید و بستن تنظیمات", color = p.emerald, fontWeight = FontWeight.ExtraBold, fontSize = 12.sp)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
             if (showDatacenterPicker) {
                 Dialog(onDismissRequest = { showDatacenterPicker = false }) {
                     CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
