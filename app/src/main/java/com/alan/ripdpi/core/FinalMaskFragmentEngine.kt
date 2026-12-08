@@ -17,7 +17,7 @@ import java.util.concurrent.ThreadLocalRandom
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
- * Exact Kotlin port of the PattN fork's `finalmask` fragment engine:
+ * Exact Kotlin port of FinalMask fragment engine:
  * - Parses {"tcp":[{"type":"fragment","settings":{...}}, ...]}
  * - Supports packets ("tlshello", single int, or "lo-hi" range), lengths/length, delays/delay, maxSplit
  * - Supports chained masks, TLS ClientHello record splitting (with single-write merge when delay=0),
@@ -401,7 +401,7 @@ internal class FinalMaskSocketWrapper(
 
 /**
  * Loopback TCP proxy on 127.0.0.1 that fragments outgoing connections via FinalMaskFragmentEngine.
- * Allows stock Xray-core (which cannot parse PattN's finalmask JSON) to get identical fragment behavior.
+ * Allows stock Xray-core (which cannot parse FinalMask JSON) to get identical fragment behavior.
  */
 class FinalMaskLoopbackProxy private constructor(
     private val server: ServerSocket,

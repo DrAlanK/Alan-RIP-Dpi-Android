@@ -248,7 +248,7 @@ class AlanAutoPilotEngine private constructor(context: Context) : AlanEngineCont
         startSelfHealingWatchdog()
         startMemoryLeakGuard()
         triggerInstantGeoLocationProbes(_profiles.value.filter { it.countryCode == "UN" }, allowMicroTunnelForCdn = false)
-        scope.launch { delay(250L); appendLog("[Alan-RIP-Dpi v2.4.0] Core Ready (${xrayCoreManager.getXrayVersion()})") }
+        scope.launch { delay(250L); appendLog("[Alan-RIP-Dpi v2.5.0] Core Ready (${xrayCoreManager.getXrayVersion()})") }
     }
 
     fun bindVpnPermissionRequester(requester: ((() -> Unit) -> Unit)?) {
@@ -1372,6 +1372,16 @@ class AlanAutoPilotEngine private constructor(context: Context) : AlanEngineCont
                         engineMode = if (lockNow) "manual_lock" else if (cur.engineMode == "manual_lock") "auto_hybrid" else cur.engineMode
                     )
                     liveBridge?.setMethodLocked(lockNow)
+                }
+                "finalmaskEnabled" -> {
+                    val en = (v as? Boolean) ?: v.toString().toBoolean()
+                    cur = cur.copy(finalmaskEnabled = en)
+                    liveBridge?.setFinalmask(en, cur.finalmaskJson)
+                }
+                "finalmaskJson" -> {
+                    val fj = v.toString().trim()
+                    cur = cur.copy(finalmaskJson = fj)
+                    liveBridge?.setFinalmask(cur.finalmaskEnabled, fj)
                 }
                 "warmPoolMode" -> {
                     val wm = v.toString().trim().uppercase(Locale.US).takeIf { it in setOf("AUTO", "FAST", "OFF") } ?: "AUTO"
@@ -5016,6 +5026,8 @@ class AlanAutoPilotEngine private constructor(context: Context) : AlanEngineCont
                 }
             },
             initialWarmPoolMode = _settings.value.warmPoolMode,
+            initialFinalmaskEnabled = _settings.value.finalmaskEnabled,
+            initialFinalmaskJson = _settings.value.finalmaskJson,
             warmBudgetProvider = { computeAdaptiveWarmPoolBudget() },
             protectSocket = { sock -> AlanVpnService.protectRawSocket(sock) },
             onLog = { m -> appendLog(m) }
@@ -6379,6 +6391,8 @@ class AlanAutoPilotEngine private constructor(context: Context) : AlanEngineCont
                         memoryAuditIntervalMin = j.optInt("memoryAuditIntervalMin", 20),
                         methodLocked = j.optBoolean("methodLocked", false),
                         warmPoolMode = j.optString("warmPoolMode", "AUTO"),
+                        finalmaskEnabled = j.optBoolean("finalmaskEnabled", false),
+                        finalmaskJson = j.optString("finalmaskJson", FinalMaskFragmentEngine.PRESET_TLS_HELLO_BALANCED),
                         preferredAutoCountry = j.optString("preferredAutoCountry", "AUTO"),
                         preferredAutoTransport = j.optString("preferredAutoTransport", "ALL"),
                         autoRenameOnScan = j.optBoolean("autoRenameOnScan", true)
@@ -6559,6 +6573,8 @@ class AlanAutoPilotEngine private constructor(context: Context) : AlanEngineCont
                     put("memoryAuditIntervalMin", s.memoryAuditIntervalMin)
                     put("methodLocked", s.methodLocked)
                     put("warmPoolMode", s.warmPoolMode)
+                    put("finalmaskEnabled", s.finalmaskEnabled)
+                    put("finalmaskJson", s.finalmaskJson)
                     put("autoMethodStatus", _autoMethodStatus.value)
                     put("bridgePort", configuredBridgePort)
                     put("selectedProfileUid", _profiles.value.getOrNull(_selectedIndex.value)?.uid ?: selectedProfileUidPersist)

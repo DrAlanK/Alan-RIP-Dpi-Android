@@ -168,7 +168,9 @@ data class EngineSettings(
     val deepLogEnabled: Boolean = false,
     val memoryAuditIntervalMin: Int = 20,
     val methodLocked: Boolean = false,
-    val warmPoolMode: String = "AUTO"
+    val warmPoolMode: String = "AUTO",
+    val finalmaskEnabled: Boolean = false,
+    val finalmaskJson: String = """{"tcp":[{"type":"fragment","settings":{"packets":"tlshello","length":"10-20","delay":"5-15"}}]}"""
 )
 
 data class VectorSpec(

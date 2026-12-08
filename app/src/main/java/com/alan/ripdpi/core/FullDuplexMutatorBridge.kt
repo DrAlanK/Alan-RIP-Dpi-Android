@@ -49,6 +49,8 @@ class FullDuplexMutatorBridge(
     initialMethodLocked: Boolean = false,
     initialAlternateHosts: List<String> = emptyList(),
     initialWarmPoolMode: String = "AUTO",
+    initialFinalmaskEnabled: Boolean = false,
+    initialFinalmaskJson: String = "",
     private val warmBudgetProvider: (() -> Int)? = null,
     private val protectSocket: ((Socket) -> Boolean)? = null,
     private val onLog: ((String) -> Unit)? = null
@@ -197,6 +199,9 @@ class FullDuplexMutatorBridge(
     private val warmReplenishing = AtomicBoolean(false)
     private val lastWarmReplenishMs = AtomicLong(0L)
     private val warmPoolModeRef = AtomicReference(initialWarmPoolMode.trim().uppercase().ifBlank { "AUTO" })
+    private val finalmaskListRef = AtomicReference<List<FinalMaskFragmentEngine.FragCfg>>(
+        parseFinalmaskSafe(initialFinalmaskEnabled, initialFinalmaskJson)
+    )
     private val screenInteractive = AtomicBoolean(true)
     private val recentDemandsCount = AtomicInteger(0)
     private val demandWindowStartMs = AtomicLong(SystemClock.elapsedRealtime())
@@ -290,6 +295,23 @@ class FullDuplexMutatorBridge(
             return false
         }
         return true
+    }
+
+    private fun parseFinalmaskSafe(enabled: Boolean, json: String): List<FinalMaskFragmentEngine.FragCfg> {
+        if (!enabled) return emptyList()
+        val effective = json.trim().ifBlank { FinalMaskFragmentEngine.PRESET_TLS_HELLO_BALANCED }
+        return try {
+            FinalMaskFragmentEngine.parseFinalmask(effective)
+        } catch (t: Throwable) {
+            onLog?.invoke("[Bridge] FinalMask config error: ${t.message}")
+            emptyList()
+        }
+    }
+
+    fun setFinalmask(enabled: Boolean, json: String) {
+        val parsed = parseFinalmaskSafe(enabled, json)
+        finalmaskListRef.set(parsed)
+        onLog?.invoke(if (parsed.isNotEmpty()) "[Bridge] FinalMask enabled (${parsed.size} fragment layers)" else "[Bridge] FinalMask disabled")
     }
 
     fun setWarmPoolMode(mode: String) {
@@ -1164,6 +1186,88 @@ class FullDuplexMutatorBridge(
             var pendingServerReply: ByteArray? = null
             var pendingServerReplyLen = 0
             var activePathKey = "$effectiveHost:$effectivePort:${activeVec.vectorId}"
+
+            val activeFmMasks = finalmaskListRef.get()
+            if (activeFmMasks.isNotEmpty()) {
+                val rawUp = CleanIpScannerEngine.createProtectedRawSocket()
+                rawUp.tcpNoDelay = true
+                rawUp.keepAlive = true
+                rawUp.connect(InetSocketAddress(effectiveHost, effectivePort), 10_000)
+                remoteSock = rawUp
+                liveSockets[rawUp] = System.currentTimeMillis()
+                if (verboseSessionLogs || sid <= 3) {
+                    onLog?.invoke("[S#%04d] FINALMASK %s:%d | layers=%d".format(sid, effectiveHost, effectivePort, activeFmMasks.size))
+                }
+
+                val downThread = Thread({
+                    try {
+                        val dBuf = ByteArray(32 * 1024)
+                        val rIn = rawUp.getInputStream()
+                        val cOut = clientSock.getOutputStream()
+                        while (true) {
+                            val n = rIn.read(dBuf)
+                            if (n <= 0) break
+                            cOut.write(dBuf, 0, n)
+                            cOut.flush()
+                            
+                        }
+                    } catch (_: Throwable) {
+                    } finally {
+                        try { clientSock.shutdownOutput() } catch (_: Throwable) {}
+                    }
+                }, "AlanFM-Down-$sid").apply {
+                    isDaemon = true
+                    start()
+                }
+
+                val maskedOut = FinalMaskFragmentEngine.chainOutputStreams(activeFmMasks, rawUp.getOutputStream())
+                val br = java.io.BufferedInputStream(clientSock.getInputStream(), 64 * 1024)
+                val hdr = ByteArray(5)
+                var hRead = 0
+                while (hRead < 5) {
+                    val r = br.read(hdr, hRead, 5 - hRead)
+                    if (r < 0) break
+                    hRead += r
+                }
+                if (hRead == 5 && (hdr[0].toInt() and 0xFF) == 22) {
+                    val bodyLen = ((hdr[3].toInt() and 0xFF) shl 8) or (hdr[4].toInt() and 0xFF)
+                    if (bodyLen in 1..65535) {
+                        val rec = ByteArray(5 + bodyLen)
+                        System.arraycopy(hdr, 0, rec, 0, 5)
+                        var pos = 0
+                        while (pos < bodyLen) {
+                            val r = br.read(rec, 5 + pos, bodyLen - pos)
+                            if (r < 0) break
+                            pos += r
+                        }
+                        if (pos > 0) {
+                            maskedOut.write(rec, 0, 5 + pos)
+                            maskedOut.flush()
+                            txBytesTotal.addAndGet((5 + pos).toLong())
+                        }
+                    } else {
+                        maskedOut.write(hdr)
+                        maskedOut.flush()
+                        txBytesTotal.addAndGet(5L)
+                    }
+                } else if (hRead > 0) {
+                    maskedOut.write(hdr, 0, hRead)
+                    maskedOut.flush()
+                    txBytesTotal.addAndGet(hRead.toLong())
+                }
+
+                val uBuf = ByteArray(32 * 1024)
+                while (true) {
+                    val n = br.read(uBuf)
+                    if (n <= 0) break
+                    maskedOut.write(uBuf, 0, n)
+                    maskedOut.flush()
+                    txBytesTotal.addAndGet(n.toLong())
+                }
+                try { rawUp.shutdownOutput() } catch (_: Throwable) {}
+                try { downThread.join(2000) } catch (_: Throwable) {}
+                return
+            }
 
             if (!cfg.rawPassthrough) {
                 // Read ClientHello / initial flight BEFORE selecting or racing remote socket

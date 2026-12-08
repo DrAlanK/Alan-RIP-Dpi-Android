@@ -39,6 +39,9 @@ import androidx.compose.material.icons.outlined.Route
 import androidx.compose.material.icons.outlined.Share
 import androidx.compose.material.icons.outlined.UploadFile
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.foundation.border
+import androidx.compose.ui.graphics.Brush
+import com.alan.ripdpi.core.FinalMaskFragmentEngine
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
@@ -575,6 +578,99 @@ fun XraySettingsScreen(
 
             if (settings.muxEnabled) {
                 AlanSheetTextField("تعداد هم‌زمانی Mux", muxText, { muxText = it.filter(Char::isDigit) }, ltr = true, numeric = true)
+            }
+
+            // Global FinalMask Fragment Engine for Main Tunnel
+            Column(
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .alanNeuInset(cornerRadius = 15.dp, accented = settings.finalmaskEnabled)
+                    .padding(12.dp)
+            ) {
+                var finalmaskJsonDraft by remember(settings.finalmaskJson) {
+                    mutableStateOf(settings.finalmaskJson.ifBlank { FinalMaskFragmentEngine.PRESET_TLS_HELLO_BALANCED })
+                }
+                val fmCheck = remember(settings.finalmaskEnabled, finalmaskJsonDraft) {
+                    if (!settings.finalmaskEnabled) true to "غیرفعال — ترافیک از موتور VEC استاندارد عبور می‌کند"
+                    else FinalMaskFragmentEngine.validateFinalmask(finalmaskJsonDraft)
+                }
+
+                AlanNeuCheckboxRow(
+                    title = "فرگمنت قالب FinalMask (اتصال اصلی)",
+                    subtitle = "اعمال لایه‌های تقطیع JSON FinalMask مستقیم روی تمام کانکشن‌های خروجی",
+                    checked = settings.finalmaskEnabled,
+                    accentColor = Color(0xFFF43F5E),
+                    onCheckedChange = { en ->
+                        onPatchSettings(mapOf("finalmaskEnabled" to en, "finalmaskJson" to finalmaskJsonDraft.trim()))
+                    }
+                )
+
+                if (settings.finalmaskEnabled) {
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState())
+                    ) {
+                        listOf(
+                            "TLS Hello متعادل" to FinalMaskFragmentEngine.PRESET_TLS_HELLO_BALANCED,
+                            "TLS Hello چندمرحله‌ای" to FinalMaskFragmentEngine.PRESET_TLS_HELLO_STRICT,
+                            "TCP بسته‌های 1-3" to FinalMaskFragmentEngine.PRESET_TCP_1_3_MERGED
+                        ).forEach { (lbl, preset) ->
+                            Box(
+                                contentAlignment = Alignment.Center,
+                                modifier = Modifier
+                                    .height(28.dp)
+                                    .alanGlassCard(cornerRadius = 8.dp)
+                                    .clickable {
+                                        finalmaskJsonDraft = preset
+                                        onPatchSettings(mapOf("finalmaskJson" to preset))
+                                    }
+                                    .padding(horizontal = 10.dp)
+                            ) {
+                                Text(lbl, color = p.accentGold, fontWeight = FontWeight.Bold, fontSize = 9.8.sp)
+                            }
+                        }
+                    }
+
+                    AlanSheetTextField(
+                        label = "قالب JSON FinalMask (آرایه tcp با type: fragment)",
+                        value = finalmaskJsonDraft,
+                        onValueChange = { finalmaskJsonDraft = it },
+                        ltr = true,
+                        singleLine = false
+                    )
+
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(
+                            text = if (fmCheck.first) "✅ ${fmCheck.second}" else "⚠️ ${fmCheck.second}",
+                            color = if (fmCheck.first) p.emerald else p.danger,
+                            fontWeight = FontWeight.SemiBold,
+                            fontSize = 10.sp,
+                            modifier = Modifier.weight(1f)
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier
+                                .height(32.dp)
+                                .alanInteractiveLiquidGlass(highlighted = fmCheck.first, cornerRadius = 9.dp, accentBorderColor = p.emerald) {
+                                    if (fmCheck.first) {
+                                        onPatchSettings(mapOf("finalmaskJson" to finalmaskJsonDraft.trim()))
+                                        savedMsg = "قالب FinalMask ذخیره و فعال شد."
+                                    }
+                                }
+                                .padding(horizontal = 12.dp)
+                        ) {
+                            Text("ثبت FinalMask", color = p.emerald, fontWeight = FontWeight.ExtraBold, fontSize = 10.5.sp)
+                        }
+                    }
+                }
             }
 
             Column(

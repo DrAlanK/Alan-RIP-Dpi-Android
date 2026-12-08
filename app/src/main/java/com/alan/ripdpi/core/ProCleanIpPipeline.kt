@@ -20,7 +20,7 @@ import javax.net.ssl.X509TrustManager
 import kotlin.math.abs
 
 /**
- * 3-Stage Clean IP Validation Pipeline (Senpai + AshaScanner + MahsaNG + PattN Finalmask):
+ * 3-Stage Clean IP Validation Pipeline (Senpai + AshaScanner + MahsaNG FinalMask):
  * - Stage 1: Fast TCP / TLS / HTTP discovery (with OPTIONAL Finalmask fragment when explicitly enabled)
  * - Stage 2: Deep Edge verification on Stage 1 survivors:
  *     * Check Certificate / SNI Match (X509 SAN wildcard + CN matching)
