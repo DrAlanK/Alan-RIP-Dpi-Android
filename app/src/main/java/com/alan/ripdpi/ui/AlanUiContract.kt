@@ -237,7 +237,20 @@ data class CleanIpHit(
     val downloadKbps: Double = 0.0,
     val uploadKbps: Double = 0.0,
     val stagePassed: Int = 1,
-    val scanNote: String = ""
+    val scanNote: String = "",
+    val tcpMs: Int = 0,
+    val tlsMs: Int = 0,
+    val tlsVersion: String = "",
+    val cipherSuite: String = "",
+    val certSubject: String = "",
+    val certIssuer: String = "",
+    val certSans: String = "",
+    val certExpiry: String = "",
+    val httpStatus: Int = 0,
+    val dlBytes: Long = 0L,
+    val ulBytes: Long = 0L,
+    val speedSource: String = "",
+    val ignoredGuards: String = ""
 )
 
 data class ProCleanIpScanOptions(
@@ -259,7 +272,9 @@ data class ProCleanIpScanOptions(
     val fragmentEnabled: Boolean = false, // Optional feature (OFF by default)
     val finalmaskJson: String = "",
     val enableSpeedTest: Boolean = false,
-    val speedTestProfileIndex: Int = -1 // -1 = Direct Edge DL/UL, >=0 = User Config SpeedTest
+    val speedTestProfileIndex: Int = -1,
+    val maxDownloadKb: Int = 256,
+    val maxUploadKb: Int = 64
 )
 
 data class CleanIpScanState(
@@ -267,7 +282,7 @@ data class CleanIpScanState(
     val sourceMode: String = "github",
     val port: Int = 443,
     val percent: Int = 0,
-    val summary: String = "آماده اسکن IP تمیز کلادفلر",
+    val summary: String = "آماده اسکن جامع IP",
     val loadedSubnetsCount: Int = 22,
     val platform: String = "cloudflare",
     val portsCsv: String = "443",

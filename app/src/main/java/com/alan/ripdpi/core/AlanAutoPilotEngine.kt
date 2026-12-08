@@ -248,7 +248,7 @@ class AlanAutoPilotEngine private constructor(context: Context) : AlanEngineCont
         startSelfHealingWatchdog()
         startMemoryLeakGuard()
         triggerInstantGeoLocationProbes(_profiles.value.filter { it.countryCode == "UN" }, allowMicroTunnelForCdn = false)
-        scope.launch { delay(250L); appendLog("[Alan-RIP-Dpi v2.5.0] Core Ready (${xrayCoreManager.getXrayVersion()})") }
+        scope.launch { delay(250L); appendLog("[Alan-RIP-Dpi v2.6.0] Core Ready (${xrayCoreManager.getXrayVersion()})") }
     }
 
     fun bindVpnPermissionRequester(requester: ((() -> Unit) -> Unit)?) {
@@ -1761,47 +1761,30 @@ class AlanAutoPilotEngine private constructor(context: Context) : AlanEngineCont
             val dcTag = options.platform.trim().uppercase(Locale.US).ifBlank { "CLOUDFLARE" }
             val ports = CleanIpScannerEngine.parsePortList(options.portsCsv)
             val firstPort = ports.firstOrNull() ?: 443
-            val stage1Mode = options.stage1Mode.trim().uppercase(Locale.US).takeIf { it in setOf("TCP", "TLS", "HTTP") } ?: "TLS"
             val effWorkers = if (options.gentleMode) options.workers.coerceIn(1, 5) else options.workers.coerceIn(2, 48)
             val effDelay = if (options.gentleMode) options.delayMs.coerceAtLeast(240) else options.delayMs.coerceAtLeast(0)
             val effTimeout = options.timeoutMs.coerceIn(500, 6000)
             val effProbes = options.probeCount.coerceIn(1, 5)
             val resultCap = if (options.maxResults <= 0) Int.MAX_VALUE else options.maxResults.coerceIn(1, 1000)
+            val maxDlKb = options.maxDownloadKb.coerceIn(16, 16384)
+            val maxUlKb = options.maxUploadKb.coerceIn(0, 8192)
 
-            // Parse & validate Finalmask ONLY if user explicitly enabled optional Fragment feature
             val activeFinalmaskJson = if (options.fragmentEnabled) {
                 options.finalmaskJson.trim().ifBlank { FinalMaskFragmentEngine.PRESET_TLS_HELLO_BALANCED }
-            } else {
-                ""
-            }
+            } else ""
             val parsedMasks: List<FinalMaskFragmentEngine.FragCfg> = if (options.fragmentEnabled) {
                 try {
                     val m = FinalMaskFragmentEngine.parseFinalmask(activeFinalmaskJson)
                     if (m.isEmpty()) {
-                        _cleanIpState.update {
-                            it.copy(
-                                isRunning = false,
-                                percent = 0,
-                                summary = "خطا در Finalmask: هیچ ماسک fragment در آرایه tcp یافت نشد."
-                            )
-                        }
+                        _cleanIpState.update { it.copy(isRunning = false, percent = 0, summary = "خطا در FinalMask: ماسک fragment یافت نشد.") }
                         return@launch
                     }
                     m
                 } catch (e: Throwable) {
-                    _cleanIpState.update {
-                        it.copy(
-                            isRunning = false,
-                            percent = 0,
-                            summary = "خطا در Finalmask: ${e.message ?: "JSON نامعتبر"}"
-                        )
-                    }
-                    appendLog("[IP-Scanner] Finalmask parse error: ${e.message}")
+                    _cleanIpState.update { it.copy(isRunning = false, percent = 0, summary = "خطا در FinalMask: ${e.message ?: "JSON نامعتبر"}") }
                     return@launch
                 }
-            } else {
-                emptyList()
-            }
+            } else emptyList()
 
             _cleanIpHits.value = emptyList()
             _cleanIpState.update {
@@ -1814,7 +1797,7 @@ class AlanAutoPilotEngine private constructor(context: Context) : AlanEngineCont
                     customSni = options.customSni.trim(),
                     gentleMode = options.gentleMode,
                     percent = 2,
-                    summary = "آماده‌سازی پایپ‌لاین ۳ مرحله‌ای [${CleanIpScannerEngine.datacenterDisplayName(dcTag)}]..."
+                    summary = "آماده‌سازی اسکن [${CleanIpScannerEngine.datacenterDisplayName(dcTag)}]..."
                 )
             }
 
@@ -1834,16 +1817,12 @@ class AlanAutoPilotEngine private constructor(context: Context) : AlanEngineCont
                         if (effectiveSni.isBlank() && parsed.inferredSni.isNotBlank()) {
                             effectiveSni = parsed.inferredSni
                         }
-                        if (parsed.cidrs.isNotEmpty() || explicitTargets.isNotEmpty()) {
-                            parsed.cidrs
-                        } else {
-                            cleanIpEngine.getSubnetsForDatacenterTag(if (dcTag == "CUSTOM") "ALL" else dcTag)
-                        }
+                        if (parsed.cidrs.isNotEmpty() || explicitTargets.isNotEmpty()) parsed.cidrs
+                        else cleanIpEngine.getSubnetsForDatacenterTag(if (dcTag == "CUSTOM") "ALL" else dcTag)
                     }
                     else -> cleanIpEngine.getSubnetsForDatacenterTag(dcTag)
                 }
 
-                // Build candidate list (unlimited explicit targets + scaled subnet sampling)
                 val candidates = ArrayList<Triple<String, Int, String>>()
                 val seenCand = HashSet<String>()
                 for ((ip, fixedPort) in explicitTargets) {
@@ -1879,46 +1858,60 @@ class AlanAutoPilotEngine private constructor(context: Context) : AlanEngineCont
                 }
 
                 val defaultPlatName = CleanIpScannerEngine.datacenterDisplayName(dcTag)
-                val needStage2 = options.requireCertMatch || options.requireColo || options.requireWs ||
-                    (stage1Mode != "HTTP" && dcTag in setOf("CLOUDFLARE", "ARVAN", "ALL"))
-                val needStage3 = options.enableSpeedTest
                 val tunedOpts = options.copy(
-                    stage1Mode = stage1Mode,
                     workers = effWorkers,
                     timeoutMs = effTimeout,
                     probeCount = effProbes,
-                    delayMs = effDelay
+                    delayMs = effDelay,
+                    maxDownloadKb = maxDlKb,
+                    maxUploadKb = maxUlKb
                 )
+                val previewPlan = ProCleanIpPipeline.resolveCdnPlan(dcTag, firstPort, effectiveSni, tunedOpts, parsedMasks)
+                val needStage2 = previewPlan.requireCertMatch || previewPlan.requireColo || previewPlan.requireWs ||
+                    dcTag in setOf("CLOUDFLARE", "ARVAN", "ALL")
+                val needStage3 = options.enableSpeedTest
 
-                val stageFlags = buildList {
-                    add("م1:$stage1Mode")
-                    if (options.requireCertMatch) add("Cert")
-                    if (options.requireColo) add("Colo")
-                    if (options.requireWs) add("WS")
-                    if (options.fragmentEnabled) add("Frag(${parsedMasks.size})")
-                    if (needStage3) add(if (options.speedTestProfileIndex >= 0) "Speed(Config)" else "Speed(Direct)")
-                }.joinToString(" • ")
+                if (previewPlan.ignoredNotes.isNotEmpty()) {
+                    appendLog("[ProScanner] Auto-ignored incompatible guards for $dcTag: ${previewPlan.ignoredNotes.joinToString(", ")}")
+                }
 
                 _cleanIpState.update {
                     it.copy(
                         loadedSubnetsCount = subnets.size + explicitTargets.size,
                         percent = 5,
-                        summary = "مرحله ۱ ($stageFlags) • ${candidates.size} کاندیدا..."
+                        summary = "مرحله ۱ (TCP+TLS) • ${candidates.size} کاندیدا..."
                     )
                 }
-                appendLog("[ProScanner] Start | DC=$dcTag | $stageFlags | Candidates=${candidates.size} | W=$effWorkers | T=${effTimeout}ms")
 
-                // ================= STAGE 1: Fast TCP / TLS / HTTP Discovery =================
-                data class Stage1Winner(
-                    val ip: String,
-                    val port: Int,
-                    val cidr: String,
-                    val res: ProCleanIpPipeline.Stage1Result
-                )
+                // ================= STAGE 1: Unified TCP + TLS (or HTTP on plain ports) =================
+                data class Stage1Winner(val ip: String, val port: Int, val cidr: String, val res: ProCleanIpPipeline.Stage1Result)
                 val stage1Sem = kotlinx.coroutines.sync.Semaphore(effWorkers)
                 val stage1Wins = java.util.Collections.synchronizedList(ArrayList<Stage1Winner>())
                 var s1Done = 0
                 val totalCand = candidates.size
+
+                fun mapStage1Hit(w: Stage1Winner): CleanIpHit = CleanIpHit(
+                    ip = w.ip,
+                    port = w.port,
+                    latencyMs = w.res.latencyMs,
+                    subnet = w.cidr,
+                    colo = w.res.detectedColo,
+                    jitterMs = w.res.jitterMs,
+                    platform = w.res.detectedPlatform.ifBlank { defaultPlatName },
+                    certMatched = w.res.certMatched,
+                    stagePassed = 1,
+                    scanNote = w.res.note,
+                    tcpMs = w.res.tcpMs,
+                    tlsMs = w.res.tlsMs,
+                    tlsVersion = w.res.tlsVersion,
+                    cipherSuite = w.res.cipherSuite,
+                    certSubject = w.res.certSubject,
+                    certIssuer = w.res.certIssuer,
+                    certSans = w.res.certSans,
+                    certExpiry = w.res.certExpiry,
+                    httpStatus = w.res.httpStatus,
+                    ignoredGuards = w.res.ignoredGuards
+                )
 
                 withContext(Dispatchers.IO) {
                     coroutineScope {
@@ -1941,33 +1934,18 @@ class AlanAutoPilotEngine private constructor(context: Context) : AlanEngineCont
                                     )
                                     synchronized(stage1Wins) {
                                         s1Done++
-                                        if (r1.ok) {
-                                            stage1Wins.add(Stage1Winner(ip, port, cidr, r1))
-                                        }
+                                        if (r1.ok) stage1Wins.add(Stage1Winner(ip, port, cidr, r1))
                                         val pctEnd = if (needStage2 || needStage3) 45 else 98
                                         val pct = (5 + ((s1Done * (pctEnd - 5)) / totalCand.coerceAtLeast(1))).coerceIn(5, pctEnd)
                                         if (s1Done % 4 == 0 || s1Done == totalCand) {
                                             _cleanIpState.update {
                                                 it.copy(
                                                     percent = pct,
-                                                    summary = "مرحله ۱ ($stage1Mode): $s1Done/$totalCand • سالم: ${stage1Wins.size}"
+                                                    summary = "مرحله ۱: $s1Done/$totalCand • سالم: ${stage1Wins.size}"
                                                 )
                                             }
                                             if (!needStage2 && !needStage3) {
-                                                _cleanIpHits.value = stage1Wins.sortedBy { it.res.latencyMs }.take(resultCap).map { w ->
-                                                    CleanIpHit(
-                                                        ip = w.ip,
-                                                        port = w.port,
-                                                        latencyMs = w.res.latencyMs,
-                                                        subnet = w.cidr,
-                                                        colo = w.res.detectedColo,
-                                                        jitterMs = w.res.jitterMs,
-                                                        platform = w.res.detectedPlatform.ifBlank { defaultPlatName },
-                                                        certMatched = w.res.certMatched,
-                                                        stagePassed = 1,
-                                                        scanNote = w.res.note
-                                                    )
-                                                }
+                                                _cleanIpHits.value = stage1Wins.sortedBy { it.res.latencyMs }.take(resultCap).map(::mapStage1Hit)
                                             }
                                         }
                                     }
@@ -1979,25 +1957,12 @@ class AlanAutoPilotEngine private constructor(context: Context) : AlanEngineCont
 
                 val s1Sorted = synchronized(stage1Wins) { stage1Wins.sortedBy { it.res.latencyMs } }
                 if (s1Sorted.isEmpty()) {
-                    _cleanIpState.update { it.copy(isRunning = false, percent = 100, summary = "مرحله ۱: هیچ IP پاسخگویی یافت نشد.") }
+                    _cleanIpState.update { it.copy(isRunning = false, percent = 100, summary = "هیچ IP پاسخگویی یافت نشد.") }
                     return@launch
                 }
 
                 if (!needStage2 && !needStage3) {
-                    val finalHits = s1Sorted.take(resultCap).map { w ->
-                        CleanIpHit(
-                            ip = w.ip,
-                            port = w.port,
-                            latencyMs = w.res.latencyMs,
-                            subnet = w.cidr,
-                            colo = w.res.detectedColo,
-                            jitterMs = w.res.jitterMs,
-                            platform = w.res.detectedPlatform.ifBlank { defaultPlatName },
-                            certMatched = w.res.certMatched,
-                            stagePassed = 1,
-                            scanNote = w.res.note
-                        )
-                    }
+                    val finalHits = s1Sorted.take(resultCap).map(::mapStage1Hit)
                     _cleanIpHits.value = finalHits
                     _cleanIpState.update {
                         it.copy(
@@ -2009,19 +1974,13 @@ class AlanAutoPilotEngine private constructor(context: Context) : AlanEngineCont
                     return@launch
                 }
 
-                // ================= STAGE 2: Deep Edge Verification (Cert/SNI + Colo + WS) =================
+                // ================= STAGE 2: Deep CDN Verification =================
                 val stage2Input = if (resultCap == Int.MAX_VALUE) s1Sorted else s1Sorted.take(maxOf(resultCap * 3, 60))
                 val stage2Hits = java.util.Collections.synchronizedList(ArrayList<CleanIpHit>())
 
                 if (needStage2) {
-                    _cleanIpState.update {
-                        it.copy(
-                            percent = 46,
-                            summary = "مرحله ۲ (بررسی Cert/Colo/WS روی ${stage2Input.size} IP سالم مرحله ۱)..."
-                        )
-                    }
-                    val s2Workers = effWorkers.coerceIn(1, 10)
-                    val s2Sem = kotlinx.coroutines.sync.Semaphore(s2Workers)
+                    _cleanIpState.update { it.copy(percent = 46, summary = "مرحله ۲: اعتبارسنجی عمیق روی ${stage2Input.size} IP...") }
+                    val s2Sem = kotlinx.coroutines.sync.Semaphore(effWorkers.coerceIn(1, 10))
                     var s2Done = 0
                     val s2Total = stage2Input.size
 
@@ -2044,16 +2003,14 @@ class AlanAutoPilotEngine private constructor(context: Context) : AlanEngineCont
                                             s2Done++
                                             if (r2.ok) {
                                                 stage2Hits.add(
-                                                    CleanIpHit(
-                                                        ip = w.ip,
-                                                        port = w.port,
+                                                    mapStage1Hit(w).copy(
                                                         latencyMs = r2.latencyMs,
-                                                        subnet = w.cidr,
                                                         colo = r2.colo,
-                                                        jitterMs = w.res.jitterMs,
                                                         platform = r2.detectedPlatform.ifBlank { defaultPlatName },
                                                         certMatched = r2.certMatched,
                                                         wsSupported = r2.wsSupported,
+                                                        httpStatus = if (r2.httpStatus > 0) r2.httpStatus else w.res.httpStatus,
+                                                        ignoredGuards = r2.ignoredGuards.ifBlank { w.res.ignoredGuards },
                                                         stagePassed = 2,
                                                         scanNote = r2.note
                                                     )
@@ -2077,33 +2034,12 @@ class AlanAutoPilotEngine private constructor(context: Context) : AlanEngineCont
                         }
                     }
                 } else {
-                    s1Sorted.forEach { w ->
-                        stage2Hits.add(
-                            CleanIpHit(
-                                ip = w.ip,
-                                port = w.port,
-                                latencyMs = w.res.latencyMs,
-                                subnet = w.cidr,
-                                colo = w.res.detectedColo,
-                                jitterMs = w.res.jitterMs,
-                                platform = w.res.detectedPlatform.ifBlank { defaultPlatName },
-                                certMatched = w.res.certMatched,
-                                stagePassed = 1,
-                                scanNote = w.res.note
-                            )
-                        )
-                    }
+                    s1Sorted.forEach { w -> stage2Hits.add(mapStage1Hit(w)) }
                 }
 
                 val s2Sorted = synchronized(stage2Hits) { stage2Hits.sortedBy { it.latencyMs } }
                 if (s2Sorted.isEmpty()) {
-                    _cleanIpState.update {
-                        it.copy(
-                            isRunning = false,
-                            percent = 100,
-                            summary = "مرحله ۲: از ${stage2Input.size} IP مرحله اول، هیچ‌کدام شرط‌های Cert/Colo/WS را پاس نکردند."
-                        )
-                    }
+                    _cleanIpState.update { it.copy(isRunning = false, percent = 100, summary = "مرحله ۲: هیچ IP شرط‌های فعال را پاس نکرد.") }
                     return@launch
                 }
 
@@ -2114,25 +2050,23 @@ class AlanAutoPilotEngine private constructor(context: Context) : AlanEngineCont
                         it.copy(
                             isRunning = false,
                             percent = 100,
-                            summary = "اسکن ۲ مرحله‌ای کامل شد: ${finalHits.size} IP تاییدشده (بهترین: ${finalHits.first().latencyMs}ms)"
+                            summary = "اسکن کامل شد: ${finalHits.size} IP تاییدشده (بهترین: ${finalHits.first().latencyMs}ms)"
                         )
                     }
-                    appendLog("[ProScanner] Stage 2 Done: ${finalHits.size} verified IPs.")
                     return@launch
                 }
 
-                // ================= STAGE 3: Real Data Flow SpeedTest (DL + UL KB/s) =================
+                // ================= STAGE 3: Bounded Real Data Flow SpeedTest (DL + UL) =================
                 val speedTargetPool = if (resultCap == Int.MAX_VALUE) s2Sorted.take(80) else s2Sorted.take(maxOf(resultCap * 2, 24).coerceAtMost(80))
                 val s3Winners = java.util.Collections.synchronizedList(ArrayList<CleanIpHit>())
                 val userProfiles = _profiles.value
                 val selectedConfig = if (options.speedTestProfileIndex in userProfiles.indices) userProfiles[options.speedTestProfileIndex] else null
 
                 if (selectedConfig != null) {
-                    // Stage 3B: Real Xray Config Speed Test (Senpai-style) with optional FinalMaskLoopbackProxy
                     _cleanIpState.update {
                         it.copy(
                             percent = 73,
-                            summary = "مرحله ۳: تست سرعت با کانفیگ '${selectedConfig.name.take(22)}' روی ${speedTargetPool.size} IP..."
+                            summary = "مرحله ۳: تست سرعت با کانفیگ (${maxDlKb}KB↓ / ${maxUlKb}KB↑) روی ${speedTargetPool.size} IP..."
                         )
                     }
                     val cfg = _settings.value
@@ -2144,22 +2078,14 @@ class AlanAutoPilotEngine private constructor(context: Context) : AlanEngineCont
                             teardownActiveRuntime()
                             _engineState.value = EngineState.DISCONNECTED
                         }
-                        val chunks = speedTargetPool.chunked(4)
-                        for (chunk in chunks) {
+                        for (chunk in speedTargetPool.chunked(4)) {
                             if (!isActive) break
                             val laneSpecs = chunk.map { hit ->
-                                // Preserve original SNI/Host on profile; only bind target port + endpoint IP
-                                val clonedProf = selectedConfig.copy(
-                                    uid = "${selectedConfig.uid}_${hit.ip}_${hit.port}",
-                                    port = hit.port
-                                )
-                                clonedProf to hit.ip
+                                selectedConfig.copy(uid = "${selectedConfig.uid}_${hit.ip}_${hit.port}", port = hit.port) to hit.ip
                             }
                             val multiSession = try {
                                 UriConfigCodec.compileMultiLaneProbeSession(laneSpecs, cfg)
-                            } catch (_: Throwable) {
-                                null
-                            } ?: continue
+                            } catch (_: Throwable) { null } ?: continue
 
                             val bridges = ArrayList<FullDuplexMutatorBridge>(multiSession.lanes.size)
                             val fmProxies = ArrayList<FinalMaskLoopbackProxy>()
@@ -2168,17 +2094,11 @@ class AlanAutoPilotEngine private constructor(context: Context) : AlanEngineCont
                                 for ((lIdx, lane) in multiSession.lanes.withIndex()) {
                                     val hit = chunk[lIdx]
                                     val fmProxy = if (options.fragmentEnabled && parsedMasks.isNotEmpty()) {
-                                        FinalMaskLoopbackProxy.start(
-                                            enabled = true,
-                                            finalmaskJson = activeFinalmaskJson,
-                                            targetHost = hit.ip,
-                                            targetPort = hit.port
-                                        )
+                                        FinalMaskLoopbackProxy.start(true, activeFinalmaskJson, hit.ip, hit.port)
                                     } else null
                                     if (fmProxy != null) fmProxies.add(fmProxy)
 
-                                    val plan = UriConfigCodec.buildBalancedRacePlan(lane.profile, cfg)
-                                    val vec = plan.first()
+                                    val vec = UriConfigCodec.buildBalancedRacePlan(lane.profile, cfg).first()
                                     val br = FullDuplexMutatorBridge(
                                         listenPort = lane.bridgePort,
                                         initialRemoteHost = fmProxy?.host ?: hit.ip,
@@ -2186,7 +2106,6 @@ class AlanAutoPilotEngine private constructor(context: Context) : AlanEngineCont
                                         initialVector = vec,
                                         initialCustomStride = cfg.forwardStrideBytes,
                                         initialJitterBytes = cfg.strideJitterBytes,
-                                        // Pure TCP passthrough when Fragment is OFF; FinalMask proxy handles fragment when ON
                                         initialRawPassthrough = true
                                     )
                                     br.start()
@@ -2200,24 +2119,24 @@ class AlanAutoPilotEngine private constructor(context: Context) : AlanEngineCont
                                             async(Dispatchers.IO) {
                                                 val hit = chunk[lIdx]
                                                 try {
-                                                    val pRes = TunnelStreamVerifier.probeTunnelAndGeo(
-                                                        httpPort = lane.httpPort,
-                                                        timeoutMs = 2600L,
-                                                        fetchGeo = false
-                                                    )
+                                                    val pRes = TunnelStreamVerifier.probeTunnelAndGeo(lane.httpPort, 2600L, false)
                                                     if (pRes.ok && pRes.latencyMs > 0) {
-                                                        val dlRes = TunnelStreamVerifier.measureSustainedDownloadKbps(lane.httpPort, 3000L)
-                                                        val ulRes = TunnelStreamVerifier.measureAccurateUploadKbps(lane.httpPort, 3000L)
-                                                        if (dlRes.ok && dlRes.kbps > 1.0f) {
+                                                        val sp = ProCleanIpPipeline.measureProxySpeedBounded(
+                                                            httpPort = lane.httpPort,
+                                                            maxDownloadKb = maxDlKb,
+                                                            maxUploadKb = maxUlKb,
+                                                            timeoutMs = 4500
+                                                        )
+                                                        if (sp.ok) {
                                                             val enriched = hit.copy(
                                                                 latencyMs = pRes.latencyMs,
-                                                                downloadKbps = dlRes.kbps.toDouble(),
-                                                                uploadKbps = if (ulRes.ok) ulRes.kbps.toDouble() else 0.0,
+                                                                downloadKbps = sp.downloadKbps,
+                                                                uploadKbps = sp.uploadKbps,
+                                                                dlBytes = sp.dlBytes,
+                                                                ulBytes = sp.ulBytes,
+                                                                speedSource = "کانفیگ: ${selectedConfig.name.take(20)}",
                                                                 stagePassed = 3,
-                                                                scanNote = buildString {
-                                                                    if (hit.scanNote.isNotBlank()) append(hit.scanNote).append(" • ")
-                                                                    append("Config OK")
-                                                                }
+                                                                scanNote = sp.note
                                                             )
                                                             synchronized(s3Winners) {
                                                                 s3Winners.add(enriched)
@@ -2233,10 +2152,7 @@ class AlanAutoPilotEngine private constructor(context: Context) : AlanEngineCont
                                                         s3Done++
                                                         val pct = (73 + ((s3Done * 25) / s3Total.coerceAtLeast(1))).coerceIn(73, 98)
                                                         _cleanIpState.update {
-                                                            it.copy(
-                                                                percent = pct,
-                                                                summary = "مرحله ۳ (تست کانفیگ): $s3Done/$s3Total • دیتافلو سالم: ${s3Winners.size}"
-                                                            )
+                                                            it.copy(percent = pct, summary = "مرحله ۳ (کانفیگ): $s3Done/$s3Total • سالم: ${s3Winners.size}")
                                                         }
                                                     }
                                                 }
@@ -2253,11 +2169,10 @@ class AlanAutoPilotEngine private constructor(context: Context) : AlanEngineCont
                         }
                     }
                 } else {
-                    // Stage 3A: Direct Edge SpeedTest (DL + UL KB/s) without stopping active VPN or needing a config
                     _cleanIpState.update {
                         it.copy(
                             percent = 73,
-                            summary = "مرحله ۳: تست دیتافلوی مستقیم لبه (↓ DL / ↑ UL) روی ${speedTargetPool.size} IP..."
+                            summary = "مرحله ۳: تست دیتافلو (${maxDlKb}KB↓ / ${maxUlKb}KB↑) روی ${speedTargetPool.size} IP..."
                         )
                     }
                     val s3Sem = kotlinx.coroutines.sync.Semaphore(4)
@@ -2275,7 +2190,9 @@ class AlanAutoPilotEngine private constructor(context: Context) : AlanEngineCont
                                             port = hit.port,
                                             sni = effectiveSni,
                                             options = tunedOpts,
-                                            masks = parsedMasks
+                                            masks = parsedMasks,
+                                            detectedPlatform = hit.platform,
+                                            detectedColo = hit.colo
                                         )
                                         synchronized(s3Winners) {
                                             s3Done++
@@ -2284,6 +2201,9 @@ class AlanAutoPilotEngine private constructor(context: Context) : AlanEngineCont
                                                     hit.copy(
                                                         downloadKbps = sp.downloadKbps,
                                                         uploadKbps = sp.uploadKbps,
+                                                        dlBytes = sp.dlBytes,
+                                                        ulBytes = sp.ulBytes,
+                                                        speedSource = "مستقیم لبه",
                                                         stagePassed = 3,
                                                         scanNote = sp.note
                                                     )
@@ -2294,10 +2214,7 @@ class AlanAutoPilotEngine private constructor(context: Context) : AlanEngineCont
                                             }
                                             val pct = (73 + ((s3Done * 25) / s3Total.coerceAtLeast(1))).coerceIn(73, 98)
                                             _cleanIpState.update {
-                                                it.copy(
-                                                    percent = pct,
-                                                    summary = "مرحله ۳ (دیتافلو): $s3Done/$s3Total • سالم: ${s3Winners.size}"
-                                                )
+                                                it.copy(percent = pct, summary = "مرحله ۳: $s3Done/$s3Total • دیتافلو سالم: ${s3Winners.size}")
                                             }
                                         }
                                     }
@@ -2317,18 +2234,16 @@ class AlanAutoPilotEngine private constructor(context: Context) : AlanEngineCont
                         percent = 100,
                         summary = if (finalSpeedHits.isNotEmpty()) {
                             val top = finalSpeedHits.first()
-                            "پایپ‌لاین ۳ مرحله‌ای کامل شد: ${finalSpeedHits.size} IP با دیتافلو واقعی (بهترین: ${top.latencyMs}ms • ↓${"%.0f".format(Locale.US, top.downloadKbps)} ↑${"%.0f".format(Locale.US, top.uploadKbps)} KB/s)"
+                            "کامل شد: ${finalSpeedHits.size} IP با دیتافلو واقعی (بهترین: ${top.latencyMs}ms • ↓${"%.0f".format(Locale.US, top.downloadKbps)} ↑${"%.0f".format(Locale.US, top.uploadKbps)} KB/s)"
                         } else {
-                            "مرحله ۳: هیچ‌کدام از ${speedTargetPool.size} IP دیتافلو واقعی (DL/UL) ندادند."
+                            "مرحله ۳: هیچ IP دیتافلو واقعی نداد."
                         }
                     )
                 }
-                appendLog("[ProScanner] Stage 3 Done: ${finalSpeedHits.size} speed-verified IPs.")
             } catch (_: CancellationException) {
                 _cleanIpState.update { it.copy(isRunning = false, summary = "اسکن IP متوقف شد.") }
             } catch (t: Throwable) {
                 _cleanIpState.update { it.copy(isRunning = false, summary = "خطا در اسکنر: ${t.javaClass.simpleName}") }
-                appendLog("[ProScanner] Error: ${t.message}")
             } finally {
                 _cleanIpState.update { it.copy(isRunning = false) }
             }
