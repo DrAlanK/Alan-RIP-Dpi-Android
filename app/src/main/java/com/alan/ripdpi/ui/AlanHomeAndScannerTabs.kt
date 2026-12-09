@@ -417,7 +417,7 @@ fun HomeTabScreen(
                 listOf(
                     "VPN" to "وی‌پی‌ان",
                     "PROXY" to "پروکسی",
-                    "DOH_VEIL" to "دی‌ان‌اس DoH"
+                    "DOH_VEIL" to "تونل DNS"
                 ).forEach { (modeKey, modeTitle) ->
                     val selected = curMode == modeKey
                     Box(

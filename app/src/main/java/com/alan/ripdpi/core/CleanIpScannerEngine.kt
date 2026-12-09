@@ -1,4 +1,6 @@
 package com.alan.ripdpi.core
+import java.net.Inet6Address
+import java.math.BigInteger
 
 import android.annotation.SuppressLint
 import android.content.Context
@@ -678,9 +680,16 @@ class CleanIpScannerEngine(context: Context) {
         val inputRanges = if (ranges.isEmpty()) (SEED_CLEAN_IPS + DEFAULT_CF_SUBNETS) else ranges
 
         val cidrEntries = ArrayList<String>()
-        for (r in inputRanges) {
-            if (!r.contains("/") && !r.contains("-") && r.count { it == '.' } == 3) {
-                out[r] = r.substringBeforeLast(".") + ".0/24"
+        for (raw in inputRanges) {
+            val r = raw.trim()
+            if (r.isEmpty()) continue
+            if (!r.contains("/") && !r.contains("-")) {
+                if (r.count { it == '.' } == 3) {
+                    out[r] = r.substringBeforeLast(".") + ".0/24"
+                } else if (r.contains(":")) {
+                    val clean6 = r.removeSurrounding("[", "]")
+                    if (isValidIpv6Literal(clean6)) out[clean6] = "$clean6/128"
+                }
             } else {
                 cidrEntries.add(r)
             }
@@ -691,70 +700,137 @@ class CleanIpScannerEngine(context: Context) {
             }
         }
 
-        if (cidrEntries.isEmpty()) {
+        if (cidrEntries.isEmpty() || out.size >= totalCount) {
             return out.entries.take(totalCount).map { it.key to it.value }
         }
 
-        val remainingWanted = (totalCount - out.size).coerceAtLeast(16)
-        val perRange = maxOf(2, (remainingWanted / cidrEntries.size.coerceAtLeast(1)) + 1)
-
+        // Prepare balanced per-range samplers so 10x /24 CIDRs are scanned EVENLY in Round-Robin order!
+        val samplers = ArrayList<Pair<String, () -> String?>>(cidrEntries.size)
         for (entry in cidrEntries.shuffled()) {
-            if (out.size >= totalCount) break
+            // Case 1: IPv6 CIDR (e.g. 2606:4700::/32 or 2a06:98c1::/29)
+            if (entry.contains(":") && entry.contains("/")) {
+                val ipPart = entry.substringBefore("/").trim().removeSurrounding("[", "]")
+                val prefix = entry.substringAfter("/", "64").toIntOrNull()?.coerceIn(16, 128) ?: 64
+                val baseBig = ipv6ToBigInt(ipPart) ?: continue
+                if (prefix == 128) {
+                    var emitted = false
+                    samplers.add(entry to {
+                        if (emitted) null else { emitted = true; ipPart }
+                    })
+                } else {
+                    val hostBits = 128 - prefix
+                    val netMask = BigInteger.ONE.shiftLeft(128).subtract(BigInteger.ONE)
+                        .xor(BigInteger.ONE.shiftLeft(hostBits).subtract(BigInteger.ONE))
+                    val netBase = baseBig.and(netMask)
+                    val jRand = java.util.Random()
+                    samplers.add(entry to {
+                        val randHost = BigInteger(hostBits, jRand)
+                        val picked = netBase.or(randHost)
+                        bigIntToIpv6(picked)
+                    })
+                }
+                continue
+            }
+
+            // Case 2: IPv4 explicit range (a.b.c.d-e.f.g.h)
             if (entry.contains("-") && !entry.contains("/")) {
                 val left = entry.substringBefore("-").trim()
                 val right = entry.substringAfter("-").trim()
                 val startLong = ipv4ToLong(left)
-                val endLong = if (right.contains(".")) {
-                    ipv4ToLong(right)
-                } else {
-                    ipv4ToLong("${left.substringBeforeLast(".")}.$right")
-                }
+                val endLong = if (right.contains(".")) ipv4ToLong(right)
+                else ipv4ToLong("${left.substringBeforeLast(".")}.$right")
                 if (startLong != null && endLong != null && endLong >= startLong) {
                     val span = (endLong - startLong + 1L).coerceAtLeast(1L)
-                    val cnt = minOf(perRange.toLong(), span).toInt().coerceAtLeast(1)
-                    repeat(cnt) {
-                        val pick = startLong + Random.nextLong(span)
-                        out[longToIpv4(pick)] = entry
+                    if (span <= 512L) {
+                        val pool = (0 until span.toInt()).map { startLong + it }.shuffled().iterator()
+                        samplers.add(entry to { if (pool.hasNext()) longToIpv4(pool.next()) else null })
+                    } else {
+                        samplers.add(entry to { longToIpv4(startLong + Random.nextLong(span)) })
                     }
                 }
                 continue
             }
 
+            // Case 3: IPv4 CIDR (/8 .. /32)
             val ipPart = entry.substringBefore("/").trim()
             val prefix = entry.substringAfter("/", "24").toIntOrNull()?.coerceIn(8, 32) ?: 24
             val baseLong = ipv4ToLong(ipPart) ?: continue
             if (prefix == 32) {
-                out[ipPart] = entry
+                var emitted = false
+                samplers.add(entry to { if (emitted) null else { emitted = true; ipPart } })
                 continue
             }
-            if (prefix == 24) {
-                val subPrefix = ipPart.substringBeforeLast(".")
-                val octets = (2..252).shuffled().take(minOf(perRange, 12))
-                for (lastOctet in octets) {
-                    out["$subPrefix.$lastOctet"] = entry
-                    if (out.size >= totalCount) break
-                }
-                continue
-            }
-
-            val hostBits = (32 - prefix).coerceIn(1, 20)
-            val mask = (0xFFFFFFFFL shl (32 - prefix)) and 0xFFFFFFFFL
+            val hostBits = 32 - prefix
+            val mask = if (prefix == 0) 0L else (-1L shl hostBits) and 0xFFFFFFFFL
             val netBase = baseLong and mask
-            val maxOffset = (1L shl hostBits) - 2L
-            repeat(perRange) {
-                val randOffset = if (maxOffset > 2L) Random.nextLong(2L, maxOffset) else 1L
-                val candidateLong = netBase or randOffset
-                val lastOctet = candidateLong and 0xFFL
-                val safeLong = if (lastOctet < 2L || lastOctet > 252L) {
-                    (candidateLong and 0xFFFFFF00L) or Random.nextLong(2L, 252L)
-                } else {
-                    candidateLong
-                }
-                out[longToIpv4(safeLong)] = entry
+            val totalHosts = (1L shl hostBits)
+            if (totalHosts <= 512L) {
+                val lo = if (totalHosts > 2L) 1L else 0L
+                val hi = if (totalHosts > 2L) totalHosts - 2L else totalHosts - 1L
+                val offsets = (lo..hi).toList().shuffled().iterator()
+                samplers.add(entry to {
+                    if (offsets.hasNext()) longToIpv4(netBase + offsets.next()) else null
+                })
+            } else {
+                val usable = (totalHosts - 2L).coerceAtLeast(1L)
+                samplers.add(entry to {
+                    val off = 1L + Random.nextLong(usable)
+                    longToIpv4(netBase + off)
+                })
             }
         }
 
+        if (samplers.isEmpty()) {
+            return out.entries.take(totalCount).map { it.key to it.value }
+        }
+
+        // True Round-Robin loop: pull 1 fresh IP from every CIDR in turn so ALL CIDRs are covered evenly
+        var stagnantRounds = 0
+        while (out.size < totalCount && stagnantRounds < 3) {
+            val sizeBefore = out.size
+            for ((label, nextFn) in samplers) {
+                if (out.size >= totalCount) break
+                var tries = 0
+                while (tries < 4) {
+                    val cand = nextFn() ?: break
+                    tries++
+                    if (!isPoisonedIranIp(cand) && !out.containsKey(cand)) {
+                        out[cand] = label
+                        break
+                    }
+                }
+            }
+            if (out.size == sizeBefore) stagnantRounds++ else stagnantRounds = 0
+        }
+
         return out.entries.take(totalCount).map { it.key to it.value }
+    }
+
+    private fun isValidIpv6Literal(s: String): Boolean {
+        if (!s.contains(":") || s.count { it == ':' } < 2) return false
+        if (!s.all { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' || it == ':' || it == '.' }) return false
+        return try { InetAddress.getByName(s) is Inet6Address } catch (_: Throwable) { false }
+    }
+
+    private fun ipv6ToBigInt(s: String): BigInteger? {
+        if (!isValidIpv6Literal(s)) return null
+        return try {
+            val bytes = InetAddress.getByName(s).address
+            if (bytes.size != 16) null else BigInteger(1, bytes)
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    private fun bigIntToIpv6(v: BigInteger): String {
+        val raw = v.toByteArray()
+        val fixed = ByteArray(16)
+        if (raw.size >= 16) {
+            System.arraycopy(raw, raw.size - 16, fixed, 0, 16)
+        } else {
+            System.arraycopy(raw, 0, fixed, 16 - raw.size, raw.size)
+        }
+        return InetAddress.getByAddress(fixed).hostAddress ?: "::1"
     }
 
     // Exact Android equivalent of _tls_bio_trace_probe from clean_ip_3.py using SSLEngine + [37, 24, 32] record reframing!
@@ -1284,51 +1360,73 @@ class CleanIpScannerEngine(context: Context) {
 
         val ip4Regex = Regex("""^(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})$""")
         val ipPortRegex = Regex("""^(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}):(\d{1,5})$""")
-        val cidrRegex = Regex("""^(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})/(\d{1,2})$""")
-        val rangeRegex = Regex("""^(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})\s*-\s*(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})$""")
+        val cidr4Regex = Regex("""^(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})/(\d{1,2})$""")
+        val range4Regex = Regex("""^(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})\s*-\s*(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})$""")
+        val ip6BracketPortRegex = Regex("""^\[([0-9a-fA-F:]+)\]:(\d{1,5})$""")
+        val cidr6Regex = Regex("""^\[?([0-9a-fA-F:]+)\]?/(\d{1,3})$""")
 
         raw.lineSequence().forEach { rawLine ->
             val noComment = rawLine.substringBefore("#").substringBefore("//").trim()
             if (noComment.isEmpty()) return@forEach
-            val tokens = if (rangeRegex.matches(noComment)) listOf(noComment) else noComment.split(",", ";", "\t", " ")
+            val tokens = if (range4Regex.matches(noComment)) listOf(noComment) else noComment.split(",", ";", "\t", " ")
             for (tRaw in tokens) {
-                val t = tRaw.trim()
+                val tokWithSlash = tRaw.trim()
                     .removePrefix("https://")
                     .removePrefix("http://")
-                    .substringBefore("/")
                     .trim()
-                if (t.isEmpty()) continue
+                if (tokWithSlash.isEmpty()) continue
 
-                // Re-check raw token for CIDR (preserve /prefix!)
-                val tokWithSlash = tRaw.trim().removePrefix("https://").removePrefix("http://").trim()
-                val mCidr = cidrRegex.matchEntire(tokWithSlash)
-                if (mCidr != null) {
-                    val pref = mCidr.groupValues[2].toIntOrNull() ?: continue
-                    if (pref in 8..32) cidrs.add(tokWithSlash)
-                    continue
+                // 1. IPv6 CIDR (e.g. 2606:4700::/32)
+                val mCidr6 = cidr6Regex.matchEntire(tokWithSlash)
+                if (mCidr6 != null && mCidr6.groupValues[1].contains(":")) {
+                    val addr6 = mCidr6.groupValues[1]
+                    val pref = mCidr6.groupValues[2].toIntOrNull()
+                    if (pref != null && pref in 16..128 && isValidIpv6Literal(addr6)) {
+                        cidrs.add("$addr6/$pref")
+                        continue
+                    }
                 }
 
-                val mRange = rangeRegex.matchEntire(tRaw.trim())
-                if (mRange != null) {
-                    val sLong = ipv4ToLong(mRange.groupValues[1])
-                    val eLong = ipv4ToLong(mRange.groupValues[2])
-                    if (sLong != null && eLong != null && eLong >= sLong) {
-                        val span = (eLong - sLong + 1L)
-                        val step = if (span > 180L) (span / 120L).coerceAtLeast(1L) else 1L
-                        var cur = sLong
-                        var added = 0
-                        while (cur <= eLong && added < 180) {
-                            val ip = longToIpv4(cur)
-                            if (!isPoisonedIranIp(ip) && seenExplicit.add("$ip:0")) {
-                                explicit.add(ip to null)
-                                added++
-                            }
-                            cur += step
-                        }
+                // 2. [IPv6]:Port
+                val mIp6Port = ip6BracketPortRegex.matchEntire(tokWithSlash.substringBefore("/"))
+                if (mIp6Port != null) {
+                    val addr6 = mIp6Port.groupValues[1]
+                    val prt = mIp6Port.groupValues[2].toIntOrNull()
+                    if (prt != null && prt in 1..65535 && isValidIpv6Literal(addr6) && seenExplicit.add("[$addr6]:$prt")) {
+                        explicit.add(addr6 to prt)
+                        continue
+                    }
+                }
+
+                // 3. Bare IPv6 address (with or without brackets)
+                val maybeIp6 = tokWithSlash.substringBefore("/").removeSurrounding("[", "]")
+                if (maybeIp6.contains(":") && isValidIpv6Literal(maybeIp6)) {
+                    if (seenExplicit.add("[$maybeIp6]:0")) {
+                        explicit.add(maybeIp6 to null)
                     }
                     continue
                 }
 
+                // 4. IPv4 CIDR
+                val mCidr4 = cidr4Regex.matchEntire(tokWithSlash)
+                if (mCidr4 != null) {
+                    val pref = mCidr4.groupValues[2].toIntOrNull() ?: continue
+                    if (pref in 8..32) cidrs.add(tokWithSlash)
+                    continue
+                }
+
+                // 5. IPv4 Range (a-b)
+                val mRange = range4Regex.matchEntire(tRaw.trim())
+                if (mRange != null) {
+                    val sLong = ipv4ToLong(mRange.groupValues[1])
+                    val eLong = ipv4ToLong(mRange.groupValues[2])
+                    if (sLong != null && eLong != null && eLong >= sLong) {
+                        cidrs.add("${mRange.groupValues[1]}-${mRange.groupValues[2]}")
+                    }
+                    continue
+                }
+
+                val t = tokWithSlash.substringBefore("/").trim()
                 val mIpPort = ipPortRegex.matchEntire(t)
                 if (mIpPort != null) {
                     val ip = mIpPort.groupValues[1]
@@ -1346,7 +1444,7 @@ class CleanIpScannerEngine(context: Context) {
                     continue
                 }
 
-                // Domain name (e.g. Railway/Fastly/CloudFront custom domain)
+                // 6. Domain name (resolve IPv4)
                 val hostPart = t.substringBefore(":")
                 val portPart = t.substringAfter(":", "").toIntOrNull()?.takeIf { it in 1..65535 }
                 if (hostPart.contains(".") && hostPart.all { it.isLetterOrDigit() || it == '.' || it == '-' }) {
@@ -1605,6 +1703,51 @@ class CleanIpScannerEngine(context: Context) {
         val parsed = parseCategorizedSubnetsText(DEFAULT_CATEGORIZED_SUBNETS_RAW)
         val out = LinkedHashMap<String, List<String>>()
         parsed.forEach { (k, v) -> if (v.isNotEmpty()) out[k] = v.distinct() }
+
+        // Verified working ArvanCloud ranges (30 CIDRs)
+        out["ARVAN"] = listOf(
+            "128.0.105.0/24", "185.206.92.0/22", "185.220.224.0/23", "185.220.227.0/24",
+            "185.226.116.0/22", "185.228.236.0/23", "185.228.238.0/24", "185.231.180.0/22",
+            "185.239.104.0/22", "185.74.165.0/24", "185.97.116.0/22", "188.121.96.0/19",
+            "188.213.196.0/22", "193.176.242.0/23", "37.152.176.0/20", "37.32.1.0/24",
+            "37.32.16.0/20", "37.32.2.0/24", "37.32.4.0/22", "37.32.8.0/21",
+            "45.156.180.0/22", "45.156.192.0/22", "45.82.136.0/22", "5.253.24.0/22",
+            "5.253.27.0/24", "94.101.176.0/20", "95.38.112.0/21", "95.38.160.0/21",
+            "95.38.176.0/20", "95.38.232.0/21"
+        )
+
+        // Ensure Akamai has healthy edge subnets
+        val akamaiCore = listOf(
+            "23.32.0.0/16", "23.36.0.0/16", "23.44.0.0/16", "23.48.0.0/16",
+            "23.52.0.0/16", "23.64.0.0/16", "23.72.0.0/16", "23.192.0.0/16",
+            "23.200.0.0/16", "23.212.0.0/16", "104.64.0.0/16", "104.80.0.0/16",
+            "104.96.0.0/16", "104.112.0.0/16", "184.24.0.0/16", "184.50.0.0/16",
+            "2.16.0.0/16", "2.20.0.0/16"
+        )
+        out["AKAMAI"] = (akamaiCore + (out["AKAMAI"] ?: emptyList())).distinct()
+
+        // IPv6 CDN Ranges
+        out["CLOUDFLARE_IPV6"] = listOf(
+            "2606:4700::/32", "2400:cb00::/32", "2606:4700:4700::/48",
+            "2803:f800::/32", "2405:b500::/32", "2405:8100::/32",
+            "2a06:98c0::/29", "2c0f:f248::/32"
+        )
+        out["AKAMAI_IPV6"] = listOf(
+            "2600:1400::/24", "2600:1406::/32", "2600:1408::/32",
+            "2a02:26f0::/32", "2600:1417::/32"
+        )
+        out["FASTLY_IPV6"] = listOf(
+            "2a04:4e40::/32", "2a04:4e42::/32"
+        )
+
+        // Iranian Datacenter Categories
+        out["IR_DERAK"] = listOf("5.145.112.0/22", "185.110.188.0/22", "185.143.232.0/22")
+        out["IR_ASIATECH"] = listOf("185.4.28.0/22", "185.126.200.0/22", "194.5.176.0/22", "79.175.132.0/22", "185.94.96.0/22")
+        out["IR_SHATEL"] = listOf("185.8.172.0/22", "85.15.0.0/18", "185.164.72.0/22", "94.182.128.0/18")
+        out["IR_PARSPACK"] = listOf("185.105.236.0/22", "185.141.104.0/22", "185.190.20.0/22", "194.33.104.0/22")
+        out["IR_AFRANET"] = listOf("79.127.0.0/17", "185.112.32.0/22", "217.219.0.0/18")
+        out["IR_MOBINNET"] = listOf("5.200.64.0/18", "185.55.224.0/22", "37.255.128.0/18")
+
         return out
     }
 

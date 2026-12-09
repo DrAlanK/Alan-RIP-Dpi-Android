@@ -1169,10 +1169,20 @@ class FullDuplexMutatorBridge(
                 clientSock.sendBufferSize = RX_SOCK_BUF
             } catch (_: Throwable) {}
 
-            val (effectiveHost, effectivePort) = if (socks5DynamicMode) {
+            val (rawEffectiveHost, effectivePort) = if (socks5DynamicMode) {
                 negotiateSocks5Target(clientSock) ?: return
             } else {
                 cfg.remoteHost to cfg.remotePort
+            }
+            val effectiveHost = if (
+                socks5DynamicMode &&
+                rawEffectiveHost.isNotBlank() &&
+                !rawEffectiveHost.contains(":") &&
+                !rawEffectiveHost.all { it.isDigit() || it == '.' }
+            ) {
+                AlanDohEngine.resolveDomainViaVerifiedDohBlocking(rawEffectiveHost, 1500).ifBlank { rawEffectiveHost }
+            } else {
+                rawEffectiveHost
             }
 
             if (socks5DynamicMode) {

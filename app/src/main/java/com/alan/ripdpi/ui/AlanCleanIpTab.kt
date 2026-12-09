@@ -40,6 +40,7 @@ import androidx.compose.material.icons.outlined.KeyboardArrowDown
 import androidx.compose.material.icons.outlined.Tune
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
+import com.alan.ripdpi.core.AlanDohEngine
 import com.alan.ripdpi.core.CleanIpScannerEngine
 import com.alan.ripdpi.core.FinalMaskFragmentEngine
 import androidx.compose.animation.animateColorAsState
@@ -48,6 +49,8 @@ import androidx.compose.material.icons.outlined.KeyboardArrowUp
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.material.icons.outlined.Info
 import androidx.compose.material.icons.outlined.Share
+import androidx.compose.runtime.LaunchedEffect
+import kotlinx.coroutines.delay
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
@@ -77,6 +80,9 @@ fun CleanIpScannerScreen(
     settings: EngineSettings,
     cleanIpHits: List<CleanIpHit>,
     cleanIpState: CleanIpScanState,
+    cleanIpLogs: List<String> = emptyList(),
+    scannerPrefs: ScannerPrefs = ScannerPrefs(),
+    onSaveScannerPrefs: (ScannerPrefs) -> Unit = {},
     dohServers: List<DohServerUiItem> = emptyList(),
     dohScanState: DohScanUiState = DohScanUiState(),
     onStartScan: (sourceMode: String, customRanges: String, port: Int, maxResults: Int) -> Unit,
@@ -116,7 +122,8 @@ fun CleanIpScannerScreen(
     onStartDohScan: (String) -> Unit = {},
     onStopDohScan: () -> Unit = {},
     onSelectActiveDoh: (url: String, connectNow: Boolean) -> Unit = { _, _ -> },
-    onAddCustomDohUrls: (String) -> Unit = {}
+    onAddCustomDohUrls: (String) -> Unit = {},
+    onAddCustomDnsWithScheme: (raw: String, defaultScheme: String) -> Unit = { raw, _ -> onAddCustomDohUrls(raw) }
 ) {
     val p = LocalAlanPalette.current
     val context = LocalContext.current
@@ -136,6 +143,13 @@ fun CleanIpScannerScreen(
     var showDatacenterPicker by remember { mutableStateOf(false) }
     var maxDownloadKbText by rememberSaveable { mutableStateOf("256") }
     var maxUploadKbText by rememberSaveable { mutableStateOf("64") }
+    var maxCandidatesText by rememberSaveable { mutableStateOf("320") }
+    var showMiniLog by rememberSaveable { mutableStateOf(true) }
+    var showIranianDcGroup by rememberSaveable { mutableStateOf(false) }
+    var prefsHydrated by rememberSaveable { mutableStateOf(false) }
+    var dnsChainAntiDpi by rememberSaveable { mutableStateOf(false) }
+    var dnsProtoFilter by rememberSaveable { mutableStateOf("ALL") }
+    var dnsImportScheme by rememberSaveable { mutableStateOf("tls") }
     var showExportModal by remember { mutableStateOf(false) }
     var exportIncludePort by rememberSaveable { mutableStateOf(false) }
     var inspectedHit by remember { mutableStateOf<CleanIpHit?>(null) }
@@ -162,6 +176,75 @@ fun CleanIpScannerScreen(
     var singleQuickIp by remember { mutableStateOf<String?>(null) }
 
     val checkedIps = remember { mutableStateListOf<String>() }
+
+    // Hydrate UI from disk-saved ScannerPrefs once loaded
+    LaunchedEffect(scannerPrefs) {
+        if (!prefsHydrated) {
+            selectedPlatform = scannerPrefs.selectedPlatform.ifBlank { "CLOUDFLARE" }
+            sourceMode = scannerPrefs.sourceMode.ifBlank { "github" }
+            if (scannerPrefs.customTargets.isNotBlank()) customRangesText = scannerPrefs.customTargets
+            portsCsvText = scannerPrefs.portsCsv.ifBlank { "443" }
+            customSniText = scannerPrefs.customSni
+            maxHitsText = scannerPrefs.maxResults.toString()
+            maxCandidatesText = scannerPrefs.maxCandidates.coerceIn(60, 2560).toString()
+            gentleModeEnabled = scannerPrefs.gentleMode
+            workersText = scannerPrefs.workers.toString()
+            timeoutMsText = scannerPrefs.timeoutMs.toString()
+            probeCountText = scannerPrefs.probeCount.toString()
+            delayMsText = scannerPrefs.delayMs.toString()
+            requireCertMatch = scannerPrefs.requireCertMatch
+            requireColo = scannerPrefs.requireColo
+            requireWs = scannerPrefs.requireWs
+            fragmentEnabled = scannerPrefs.fragmentEnabled
+            if (scannerPrefs.finalmaskJson.isNotBlank()) finalmaskJsonText = scannerPrefs.finalmaskJson
+            enableSpeedTest = scannerPrefs.enableSpeedTest
+            speedTestProfileIdx = scannerPrefs.speedTestProfileIdx
+            maxDownloadKbText = scannerPrefs.maxDownloadKb.toString()
+            maxUploadKbText = scannerPrefs.maxUploadKb.toString()
+            if (scannerPrefs.dohTestDomain.isNotBlank()) dohTestDomain = scannerPrefs.dohTestDomain
+            dnsChainAntiDpi = scannerPrefs.dnsChainAntiDpi
+            prefsHydrated = true
+        }
+    }
+
+    // Auto-persist every scanner setting change to disk (debounced 250ms) so exiting app NEVER resets settings!
+    LaunchedEffect(
+        prefsHydrated, selectedPlatform, sourceMode, customRangesText, portsCsvText, customSniText,
+        maxHitsText, maxCandidatesText, gentleModeEnabled, workersText, timeoutMsText, probeCountText,
+        delayMsText, requireCertMatch, requireColo, requireWs, fragmentEnabled, finalmaskJsonText,
+        enableSpeedTest, speedTestProfileIdx, maxDownloadKbText, maxUploadKbText, dohTestDomain, dnsChainAntiDpi
+    ) {
+        if (!prefsHydrated) return@LaunchedEffect
+        delay(250L)
+        onSaveScannerPrefs(
+            scannerPrefs.copy(
+                selectedPlatform = selectedPlatform,
+                sourceMode = sourceMode,
+                customTargets = customRangesText,
+                portsCsv = portsCsvText,
+                customSni = customSniText,
+                maxResults = maxHitsText.toIntOrNull()?.coerceAtLeast(0) ?: 0,
+                maxCandidates = maxCandidatesText.toIntOrNull()?.coerceIn(60, 2560) ?: 320,
+                gentleMode = gentleModeEnabled,
+                workers = workersText.toIntOrNull()?.coerceIn(1, 48) ?: 18,
+                timeoutMs = timeoutMsText.toIntOrNull()?.coerceIn(500, 6000) ?: 1800,
+                probeCount = probeCountText.toIntOrNull()?.coerceIn(1, 5) ?: 2,
+                delayMs = delayMsText.toIntOrNull()?.coerceAtLeast(0) ?: 0,
+                requireCertMatch = requireCertMatch,
+                requireColo = requireColo,
+                requireWs = requireWs,
+                fragmentEnabled = fragmentEnabled,
+                finalmaskJson = finalmaskJsonText,
+                enableSpeedTest = enableSpeedTest,
+                speedTestProfileIdx = speedTestProfileIdx,
+                maxDownloadKb = maxDownloadKbText.toIntOrNull()?.coerceIn(16, 16384) ?: 256,
+                maxUploadKb = maxUploadKbText.toIntOrNull()?.coerceIn(0, 8192) ?: 64,
+                dohTestDomain = dohTestDomain,
+                dnsChainAntiDpi = dnsChainAntiDpi
+            )
+        )
+    }
+
     val animPct by animateFloatAsState(
         targetValue = (cleanIpState.percent.coerceIn(5, 100)) / 100f,
         animationSpec = tween(220),
@@ -185,7 +268,7 @@ fun CleanIpScannerScreen(
             listOf(
                 "CLEAN_IP" to "اسکنر IP",
                 "IP_SETTINGS" to "تنظیمات اسکن",
-                "DOH_VEIL" to "اسکنر DoH"
+                "DOH_VEIL" to "اسکنر DNS"
             ).forEach { (tabKey, tabTitle) ->
                 val sel = activeSubTab == tabKey
                 Box(
@@ -214,224 +297,337 @@ fun CleanIpScannerScreen(
 
         when (activeSubTab) {
             "DOH_VEIL" -> {
-            Column(
-                verticalArrangement = Arrangement.spacedBy(10.dp),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .alanGlassCard(cornerRadius = 18.dp)
-                    .padding(14.dp)
-            ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = "دی‌ان‌اس امن فعال: ${dohScanState.activeDohName}",
-                            color = p.textPrimary,
-                            fontWeight = FontWeight.ExtraBold,
-                            fontSize = 12.5.sp
-                        )
-                        LtrContent {
-                            Text(
-                                text = dohScanState.activeDohUrl,
-                                color = p.emerald,
-                                fontSize = 10.sp,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
+                var dnsFeedback by remember { mutableStateOf("") }
+                val dnsFileLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
+                    if (uri != null) {
+                        try {
+                            val txt = context.contentResolver.openInputStream(uri)?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
+                            if (txt.isNotBlank()) {
+                                customDohInput = txt.trim()
+                                showAddDohModal = true
+                                val cnt = txt.lines().count { it.isNotBlank() }
+                                dnsFeedback = "فایل خوانده شد ($cnt خط) — پروتکل تبدیل را انتخاب و ثبت بزنید."
+                            } else {
+                                dnsFeedback = "فایل انتخابی خالی است."
+                            }
+                        } catch (t: Throwable) {
+                            dnsFeedback = "خطا در خواندن فایل: ${t.javaClass.simpleName}"
                         }
-                    }
-                    Box(
-                        contentAlignment = Alignment.Center,
-                        modifier = Modifier
-                            .height(34.dp)
-                            .alanGlassCard(cornerRadius = 10.dp)
-                            .clickable { showAddDohModal = !showAddDohModal }
-                            .padding(horizontal = 11.dp)
-                    ) {
-                        Text("افزودن مخزن DoH", color = p.accentGold, fontWeight = FontWeight.Bold, fontSize = 11.sp)
                     }
                 }
 
-                if (showAddDohModal) {
+                val filteredDns = remember(dohServers, dnsProtoFilter) {
+                    dohServers.filter { item ->
+                        val proto = AlanDohEngine.detectProtocolTag(item.url)
+                        when (dnsProtoFilter) {
+                            "HEALTHY" -> item.isHealthy
+                            "DOT" -> proto.equals("DoT", true)
+                            "DOH" -> proto.equals("DoH", true)
+                            "TCP" -> proto.equals("TCP", true)
+                            "UDP" -> proto.equals("UDP", true)
+                            else -> true
+                        }
+                    }
+                }
+
+                Column(
+                    verticalArrangement = Arrangement.spacedBy(7.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .alanGlassCard(cornerRadius = 15.dp)
+                        .padding(horizontal = 10.dp, vertical = 9.dp)
+                ) {
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            val activeProto = AlanDohEngine.detectProtocolTag(dohScanState.activeDohUrl)
+                            Text(
+                                text = "DNS فعال [$activeProto]: ${dohScanState.activeDohName}",
+                                color = p.textPrimary,
+                                fontWeight = FontWeight.ExtraBold,
+                                fontSize = 11.8.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            LtrContent {
+                                Text(
+                                    text = dohScanState.activeDohUrl,
+                                    color = p.emerald,
+                                    fontSize = 9.6.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
+                        Row(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                            Box(
+                                contentAlignment = Alignment.Center,
+                                modifier = Modifier
+                                    .height(32.dp)
+                                    .alanGlassCard(cornerRadius = 9.dp)
+                                    .clickable { dnsFileLauncher.launch(arrayOf("text/*", "application/octet-stream", "*/*")) }
+                                    .padding(horizontal = 8.dp)
+                            ) {
+                                Icon(Icons.Outlined.UploadFile, null, tint = p.emerald, modifier = Modifier.size(15.dp))
+                            }
+                            Box(
+                                contentAlignment = Alignment.Center,
+                                modifier = Modifier
+                                    .height(32.dp)
+                                    .alanGlassCard(cornerRadius = 9.dp)
+                                    .clickable { showAddDohModal = !showAddDohModal }
+                                    .padding(horizontal = 10.dp)
+                            ) {
+                                Text(if (showAddDohModal) "بستن" else "+ افزودن دستی", color = p.accentGold, fontWeight = FontWeight.Bold, fontSize = 10.5.sp)
+                            }
+                        }
+                    }
+
+                    if (showAddDohModal) {
+                        Column(
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .alanNeuInset(cornerRadius = 12.dp)
+                                .padding(9.dp)
+                        ) {
+                            Text(
+                                text = "ورود دستی DoT / DoH / TCP / UDP یا لیست IP خام (IPv4/IPv6)",
+                                color = p.accentGold,
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 10.sp
+                            )
+                            AlanSheetTextField(
+                                label = "tls://94.140.14.140 یا https://... یا IP در هر خط",
+                                value = customDohInput,
+                                onValueChange = { customDohInput = it },
+                                ltr = true,
+                                singleLine = false
+                            )
+                            Text("تبدیل خودکار IPهای خام به:", color = p.textMuted, fontSize = 9.3.sp)
+                            Row(horizontalArrangement = Arrangement.spacedBy(5.dp), modifier = Modifier.fillMaxWidth()) {
+                                listOf(
+                                    "tls" to "DoT (tls://)",
+                                    "https" to "DoH (https://)",
+                                    "tcp" to "TCP",
+                                    "udp" to "UDP"
+                                ).forEach { (sch, lbl) ->
+                                    val isSel = dnsImportScheme == sch
+                                    Box(
+                                        contentAlignment = Alignment.Center,
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .height(29.dp)
+                                            .then(
+                                                if (isSel) Modifier.alanLiquidGlass(highlighted = true, cornerRadius = 8.dp, accentBorderColor = p.emerald)
+                                                else Modifier.alanGlassCard(cornerRadius = 8.dp)
+                                            )
+                                            .clickable { dnsImportScheme = sch }
+                                    ) {
+                                        Text(lbl, color = if (isSel) p.emerald else p.textSecondary, fontWeight = FontWeight.Bold, fontSize = 9.4.sp)
+                                    }
+                                }
+                            }
+                            Box(
+                                contentAlignment = Alignment.Center,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(36.dp)
+                                    .alanInteractiveLiquidGlass(highlighted = true, cornerRadius = 10.dp, accentBorderColor = p.accentGold) {
+                                        if (customDohInput.isNotBlank()) {
+                                            onAddCustomDnsWithScheme(customDohInput, dnsImportScheme)
+                                            customDohInput = ""
+                                            showAddDohModal = false
+                                            dnsFeedback = "✅ سرورهای DNS با فرمت ${dnsImportScheme.uppercase(Locale.US)} ذخیره شدند."
+                                        }
+                                    }
+                            ) {
+                                Text("ثبت و ذخیره در لیست DNS", color = p.accentGold, fontWeight = FontWeight.ExtraBold, fontSize = 11.2.sp)
+                            }
+                        }
+                    }
+
+                    AlanNeuCheckboxRow(
+                        title = "زنجیره ضد-DPI بدون سرور (VEC / FinalMask + DNS)",
+                        subtitle = "در تونل DNS ترافیک مستقیم از متد ضد-DPI عبور می‌کند (مناسب بدون سرور و رفع نشت DNS)",
+                        checked = dnsChainAntiDpi,
+                        accentColor = Color(0xFF38BDF8),
+                        onCheckedChange = { dnsChainAntiDpi = it }
+                    )
+
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(7.dp),
                         modifier = Modifier.fillMaxWidth()
                     ) {
                         AlanSheetTextField(
-                            label = "لینک سرور DoH (https://.../dns-query)",
-                            value = customDohInput,
-                            onValueChange = { customDohInput = it },
+                            label = "دامنه تست (github.com)",
+                            value = dohTestDomain,
+                            onValueChange = { dohTestDomain = it },
                             ltr = true,
                             modifier = Modifier.weight(1f)
                         )
                         Box(
                             contentAlignment = Alignment.Center,
                             modifier = Modifier
-                                .height(48.dp)
-                                .clip(RoundedCornerShape(12.dp))
-                                .background(p.accentGold)
-                                .clickable {
-                                    if (customDohInput.isNotBlank()) {
-                                        onAddCustomDohUrls(customDohInput)
-                                        customDohInput = ""
-                                        showAddDohModal = false
-                                    }
+                                .height(44.dp)
+                                .alanInteractiveLiquidGlass(
+                                    highlighted = true,
+                                    cornerRadius = 11.dp,
+                                    accentBorderColor = if (dohScanState.isRunning) p.danger else p.emerald
+                                ) {
+                                    if (dohScanState.isRunning) onStopDohScan() else onStartDohScan(dohTestDomain)
                                 }
                                 .padding(horizontal = 14.dp)
                         ) {
-                            Text("ثبت", color = p.onAccent, fontWeight = FontWeight.ExtraBold, fontSize = 12.sp)
+                            Text(
+                                text = if (dohScanState.isRunning) "توقف" else "اسکن DNS",
+                                color = if (dohScanState.isRunning) p.danger else p.emerald,
+                                fontWeight = FontWeight.ExtraBold,
+                                fontSize = 11.8.sp
+                            )
                         }
                     }
-                }
 
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    AlanSheetTextField(
-                        label = "دامنه تست (github.com / youtube.com)",
-                        value = dohTestDomain,
-                        onValueChange = { dohTestDomain = it },
-                        ltr = true,
-                        modifier = Modifier.weight(1f)
-                    )
-                    Box(
-                        contentAlignment = Alignment.Center,
-                        modifier = Modifier
-                            .height(48.dp)
-                            .clip(RoundedCornerShape(12.dp))
-                            .background(if (dohScanState.isRunning) p.danger else p.emerald)
-                            .clickable {
-                                if (dohScanState.isRunning) onStopDohScan() else onStartDohScan(dohTestDomain)
-                            }
-                            .padding(horizontal = 16.dp)
-                    ) {
-                        Text(
-                            text = if (dohScanState.isRunning) "توقف" else "اسکن DoH",
-                            color = if (dohScanState.isRunning) Color.White else Color(0xFF07130E),
-                            fontWeight = FontWeight.ExtraBold,
-                            fontSize = 12.5.sp
-                        )
-                    }
-                }
-
-                Text(
-                    text = dohScanState.summary,
-                    color = p.textSecondary,
-                    fontSize = 11.sp,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-            }
-
-            LazyColumn(
-                verticalArrangement = Arrangement.spacedBy(8.dp),
-                contentPadding = PaddingValues(bottom = 18.dp),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .weight(1f)
-            ) {
-                itemsIndexed(dohServers, key = { _, item -> item.url }) { _, item ->
+                    // Protocol Filter Chips
                     Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween,
+                        horizontalArrangement = Arrangement.spacedBy(5.dp),
                         modifier = Modifier
                             .fillMaxWidth()
-                            .then(
-                                if (item.isSelected) {
-                                    Modifier.alanNeuInset(cornerRadius = 15.dp, accented = true)
-                                } else {
-                                    Modifier.alanGlassCard(cornerRadius = 15.dp)
-                                }
-                            )
-                            .clickable { onSelectActiveDoh(item.url, false) }
-                            .padding(horizontal = 12.dp, vertical = 10.dp)
+                            .horizontalScroll(rememberScrollState())
                     ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(6.dp)
-                            ) {
-                                Text(
-                                    text = item.name,
-                                    color = if (item.isSelected) p.accentGold else p.textPrimary,
-                                    fontWeight = FontWeight.ExtraBold,
-                                    fontSize = 12.5.sp
-                                )
-                                Box(
-                                    modifier = Modifier
-                                        .alanNeuInset(cornerRadius = 6.dp)
-                                        .padding(horizontal = 6.dp, vertical = 2.dp)
-                                ) {
-                                    LtrContent {
-                                        Text(
-                                            text = item.category,
-                                            color = p.textMuted,
-                                            fontSize = 9.sp
-                                        )
-                                    }
-                                }
-                            }
-                            LtrContent {
-                                Text(
-                                    text = item.url,
-                                    color = p.textMuted,
-                                    fontSize = 10.sp,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                            }
-                            if (item.resolvedIp.isNotBlank()) {
-                                LtrContent {
-                                    Text(
-                                        text = "IP: ${item.resolvedIp} (${item.statusDetail})",
-                                        color = p.emerald,
-                                        fontSize = 9.5.sp
-                                    )
-                                }
-                            }
-                        }
-
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(7.dp)
-                        ) {
-                            if (item.latencyMs > 0) {
-                                LtrContent {
-                                    Text(
-                                        text = "${item.latencyMs} ms",
-                                        color = p.emerald,
-                                        fontWeight = FontWeight.ExtraBold,
-                                        fontSize = 11.5.sp
-                                    )
-                                }
-                            }
+                        listOf(
+                            "ALL" to "همه (${dohServers.size})",
+                            "HEALTHY" to "سالم (${dohServers.count { it.isHealthy }})",
+                            "DOT" to "DoT",
+                            "DOH" to "DoH",
+                            "TCP" to "TCP",
+                            "UDP" to "UDP"
+                        ).forEach { (k, lbl) ->
+                            val active = dnsProtoFilter == k
                             Box(
                                 contentAlignment = Alignment.Center,
                                 modifier = Modifier
-                                    .height(32.dp)
-                                    .clip(RoundedCornerShape(9.dp))
-                                    .background(if (item.isSelected) p.emerald else p.accentGold)
-                                    .clickable { onSelectActiveDoh(item.url, true) }
-                                    .padding(horizontal = 10.dp)
+                                    .height(26.dp)
+                                    .then(if (active) Modifier.alanLiquidGlass(highlighted = true, cornerRadius = 8.dp, accentBorderColor = p.accentGold) else Modifier.alanNeuInset(cornerRadius = 8.dp))
+                                    .clickable { dnsProtoFilter = k }
+                                    .padding(horizontal = 9.dp)
                             ) {
-                                Text(
-                                    text = if (item.isSelected) "فعال" else "ست روی نت",
-                                    color = p.onAccent,
-                                    fontWeight = FontWeight.ExtraBold,
-                                    fontSize = 10.5.sp
+                                Text(lbl, color = if (active) p.accentGold else p.textSecondary, fontWeight = FontWeight.Bold, fontSize = 9.5.sp)
+                            }
+                        }
+                    }
+
+                    Text(
+                        text = dnsFeedback.ifBlank { dohScanState.summary },
+                        color = p.textSecondary,
+                        fontSize = 9.8.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+
+                LazyColumn(
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                    contentPadding = PaddingValues(bottom = 78.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .weight(1f)
+                ) {
+                    itemsIndexed(filteredDns, key = { idx, item -> "$idx-${item.url}" }) { _, item ->
+                        val protoTag = AlanDohEngine.detectProtocolTag(item.url)
+                        val protoColor = when (protoTag) {
+                            "DoT" -> Color(0xFF38BDF8)
+                            "UDP" -> Color(0xFFF59E0B)
+                            "TCP" -> Color(0xFFA78BFA)
+                            else -> p.emerald
+                        }
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .then(
+                                    if (item.isSelected) Modifier.alanNeuInset(cornerRadius = 13.dp, accented = true)
+                                    else Modifier.alanGlassCard(cornerRadius = 13.dp)
                                 )
+                                .clickable { onSelectActiveDoh(item.url, false) }
+                                .padding(horizontal = 10.dp, vertical = 8.dp)
+                        ) {
+                            Column(verticalArrangement = Arrangement.spacedBy(2.dp), modifier = Modifier.weight(1f)) {
+                                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                                    Box(
+                                        contentAlignment = Alignment.Center,
+                                        modifier = Modifier
+                                            .alanNeuInset(cornerRadius = 6.dp)
+                                            .padding(horizontal = 5.dp, vertical = 1.dp)
+                                    ) {
+                                        LtrContent {
+                                            Text(protoTag, color = protoColor, fontWeight = FontWeight.ExtraBold, fontSize = 8.6.sp)
+                                        }
+                                    }
+                                    Text(
+                                        text = item.name,
+                                        color = if (item.isSelected) p.accentGold else p.textPrimary,
+                                        fontWeight = FontWeight.ExtraBold,
+                                        fontSize = 11.5.sp,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                                LtrContent {
+                                    Text(
+                                        text = item.url,
+                                        color = p.textMuted,
+                                        fontSize = 9.sp,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                                LtrContent {
+                                    Text(
+                                        text = item.statusDetail,
+                                        color = if (item.isHealthy) p.emerald else p.textMuted,
+                                        fontWeight = if (item.isHealthy) FontWeight.Bold else FontWeight.Normal,
+                                        fontSize = 8.8.sp,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                            }
+
+                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                                if (item.latencyMs > 0) {
+                                    Box(
+                                        contentAlignment = Alignment.Center,
+                                        modifier = Modifier
+                                            .alanNeuInset(cornerRadius = 7.dp)
+                                            .padding(horizontal = 6.dp, vertical = 3.dp)
+                                    ) {
+                                        LtrContent {
+                                            Text("${item.latencyMs}ms", color = if (item.latencyMs <= 180) p.emerald else p.accentGold, fontWeight = FontWeight.ExtraBold, fontSize = 10.sp)
+                                        }
+                                    }
+                                }
+                                Box(
+                                    contentAlignment = Alignment.Center,
+                                    modifier = Modifier
+                                        .height(30.dp)
+                                        .alanInteractiveLiquidGlass(highlighted = item.isSelected || item.isHealthy, cornerRadius = 8.dp, accentBorderColor = p.emerald) {
+                                            onSelectActiveDoh(item.url, true)
+                                        }
+                                        .padding(horizontal = 9.dp)
+                                ) {
+                                    Text("اتصال", color = p.emerald, fontWeight = FontWeight.ExtraBold, fontSize = 10.sp)
+                                }
                             }
                         }
                     }
                 }
             }
-        }
 
             "IP_SETTINGS" -> {
                 val parsedPorts = remember(portsCsvText) { CleanIpScannerEngine.parsePortList(portsCsvText) }
@@ -815,6 +1011,13 @@ fun CleanIpScannerScreen(
                                     modifier = Modifier.weight(1f)
                                 )
                             }
+
+                            AlanSheetTextField(
+                                label = "حداکثر کاندیدای اسکن (60 تا 2560 — برای چند CIDR بالا ببرید)",
+                                value = maxCandidatesText,
+                                onValueChange = { maxCandidatesText = it.filter(Char::isDigit).take(4) },
+                                ltr = true
+                            )
                         }
                     }
 
@@ -858,7 +1061,7 @@ fun CleanIpScannerScreen(
                     } else {
                         cleanIpHits
                     }
-                    val entries = targetList.map { h -> if (exportIncludePort) "${h.ip}:${h.port}" else h.ip }.distinct()
+                    val entries = targetList.map { h -> if (exportIncludePort) { if (h.ip.contains(":")) "[${h.ip}]:${h.port}" else "${h.ip}:${h.port}" } else h.ip }.distinct()
                     return if (commaSeparated) entries.joinToString(",") else entries.joinToString("\n")
                 }
 
@@ -1091,7 +1294,8 @@ fun CleanIpScannerScreen(
                                                 enableSpeedTest = enableSpeedTest,
                                                 speedTestProfileIndex = speedTestProfileIdx,
                                                 maxDownloadKb = dlKb,
-                                                maxUploadKb = ulKb
+                                                maxUploadKb = ulKb,
+                                                maxCandidates = maxCandidatesText.toIntOrNull()?.coerceIn(60, 2560) ?: 320
                                             )
                                         )
                                     }
@@ -1150,13 +1354,50 @@ fun CleanIpScannerScreen(
                         }
                     }
 
-                    Text(
-                        text = feedback.ifBlank { cleanIpState.summary },
-                        color = if (cleanIpHits.isNotEmpty()) p.emerald else p.textSecondary,
-                        fontSize = 9.8.sp,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(
+                            text = feedback.ifBlank { cleanIpState.summary },
+                            color = if (cleanIpHits.isNotEmpty()) p.emerald else p.textSecondary,
+                            fontSize = 9.8.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f)
+                        )
+                        if (cleanIpLogs.isNotEmpty()) {
+                            Spacer(Modifier.width(6.dp))
+                            Text(
+                                text = if (showMiniLog) "بستن لاگ" else "لاگ (${cleanIpLogs.size})",
+                                color = p.accentGold,
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 9.4.sp,
+                                modifier = Modifier.clickable { showMiniLog = !showMiniLog }
+                            )
+                        }
+                    }
+
+                    if (showMiniLog && cleanIpLogs.isNotEmpty()) {
+                        Column(
+                            verticalArrangement = Arrangement.spacedBy(2.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .alanNeuInset(cornerRadius = 9.dp)
+                                .padding(horizontal = 8.dp, vertical = 5.dp)
+                        ) {
+                            cleanIpLogs.takeLast(4).forEach { logLine ->
+                                Text(
+                                    text = logLine,
+                                    color = if (logLine.contains("✓")) p.emerald else if (logLine.contains("✗")) p.danger else p.textMuted,
+                                    fontSize = 8.7.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
+                    }
                 }
 
                 // Full-Height Results List with Richer Metadata + Deep Details Trigger
@@ -1204,7 +1445,7 @@ fun CleanIpScannerScreen(
                                 Column(verticalArrangement = Arrangement.spacedBy(2.dp), modifier = Modifier.weight(1f)) {
                                     LtrContent {
                                         Text(
-                                            text = "${hit.ip}:${hit.port}",
+                                            text = if (hit.ip.contains(":")) "[${hit.ip}]:${hit.port}" else "${hit.ip}:${hit.port}",
                                             color = if (idx == 0) p.emerald else p.textPrimary,
                                             fontWeight = FontWeight.ExtraBold,
                                             fontSize = 12.2.sp,
@@ -1567,13 +1808,60 @@ fun CleanIpScannerScreen(
                 }
 
                 if (showDatacenterPicker) {
+                    val iranianTags = remember(datacenterOptions) {
+                        datacenterOptions.filter { it.equals("ARVAN", true) || it.startsWith("IR_", true) }
+                    }
+                    val ipv6Tags = remember(datacenterOptions) {
+                        datacenterOptions.filter { it.endsWith("_IPV6", true) }
+                    }
+                    val globalTags = remember(datacenterOptions) {
+                        datacenterOptions.filter {
+                            !it.equals("ARVAN", true) && !it.startsWith("IR_", true) && !it.endsWith("_IPV6", true)
+                        }
+                    }
+
+                    @Composable
+                    fun DcPickRow(tag: String) {
+                        val isSel = selectedPlatform.equals(tag, ignoreCase = true)
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .then(
+                                    if (isSel) Modifier.alanNeuInset(cornerRadius = 12.dp, accented = true)
+                                    else Modifier.alanGlassCard(cornerRadius = 12.dp)
+                                )
+                                .alanSpringClickable {
+                                    selectedPlatform = tag
+                                    if (tag.equals("CUSTOM", true)) {
+                                        sourceMode = "custom"
+                                    } else if (sourceMode == "custom") {
+                                        sourceMode = "github"
+                                    }
+                                    showDatacenterPicker = false
+                                }
+                                .padding(horizontal = 12.dp, vertical = 9.dp)
+                        ) {
+                            Text(
+                                text = CleanIpScannerEngine.datacenterDisplayName(tag),
+                                color = if (isSel) p.accentGold else p.textPrimary,
+                                fontWeight = if (isSel) FontWeight.ExtraBold else FontWeight.SemiBold,
+                                fontSize = 11.8.sp
+                            )
+                            if (isSel) {
+                                Icon(Icons.Outlined.Check, null, tint = p.emerald, modifier = Modifier.size(16.dp))
+                            }
+                        }
+                    }
+
                     Dialog(onDismissRequest = { showDatacenterPicker = false }) {
                         CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
                             Column(
                                 verticalArrangement = Arrangement.spacedBy(8.dp),
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .heightIn(max = 520.dp)
+                                    .heightIn(max = 560.dp)
                                     .alanLiquidGlass(highlighted = true, cornerRadius = 24.dp)
                                     .padding(14.dp)
                             ) {
@@ -1582,7 +1870,7 @@ fun CleanIpScannerScreen(
                                     horizontalArrangement = Arrangement.SpaceBetween,
                                     modifier = Modifier.fillMaxWidth()
                                 ) {
-                                    Text("انتخاب دیتاسنتر", color = p.accentGold, fontWeight = FontWeight.ExtraBold, fontSize = 13.5.sp)
+                                    Text("انتخاب دیتاسنتر هدف", color = p.accentGold, fontWeight = FontWeight.ExtraBold, fontSize = 13.5.sp)
                                     AlanNeuIconButton(Icons.Outlined.Close, p.textSecondary, 30.dp) {
                                         showDatacenterPicker = false
                                     }
@@ -1593,37 +1881,41 @@ fun CleanIpScannerScreen(
                                         .fillMaxWidth()
                                         .verticalScroll(rememberScrollState())
                                 ) {
-                                    datacenterOptions.forEach { tag ->
-                                        val isSel = selectedPlatform.equals(tag, ignoreCase = true)
+                                    Text("CDNهای جهانی", color = p.textMuted, fontWeight = FontWeight.Bold, fontSize = 10.sp)
+                                    globalTags.forEach { DcPickRow(it) }
+
+                                    if (ipv6Tags.isNotEmpty()) {
+                                        Spacer(Modifier.height(4.dp))
+                                        Text("رنج‌های IPv6", color = p.emerald, fontWeight = FontWeight.Bold, fontSize = 10.sp)
+                                        ipv6Tags.forEach { DcPickRow(it) }
+                                    }
+
+                                    if (iranianTags.isNotEmpty()) {
+                                        Spacer(Modifier.height(4.dp))
                                         Row(
                                             verticalAlignment = Alignment.CenterVertically,
                                             horizontalArrangement = Arrangement.SpaceBetween,
                                             modifier = Modifier
                                                 .fillMaxWidth()
-                                                .then(
-                                                    if (isSel) Modifier.alanNeuInset(cornerRadius = 12.dp, accented = true)
-                                                    else Modifier.alanGlassCard(cornerRadius = 12.dp)
-                                                )
-                                                .alanSpringClickable {
-                                                    selectedPlatform = tag
-                                                    if (tag.equals("CUSTOM", true)) {
-                                                        sourceMode = "custom"
-                                                    } else if (sourceMode == "custom") {
-                                                        sourceMode = "github"
-                                                    }
-                                                    showDatacenterPicker = false
-                                                }
-                                                .padding(horizontal = 12.dp, vertical = 10.dp)
+                                                .alanNeuInset(cornerRadius = 12.dp, accented = showIranianDcGroup)
+                                                .clickable { showIranianDcGroup = !showIranianDcGroup }
+                                                .padding(horizontal = 12.dp, vertical = 9.dp)
                                         ) {
                                             Text(
-                                                text = CleanIpScannerEngine.datacenterDisplayName(tag),
-                                                color = if (isSel) p.accentGold else p.textPrimary,
-                                                fontWeight = if (isSel) FontWeight.ExtraBold else FontWeight.SemiBold,
-                                                fontSize = 12.sp
+                                                text = "دیتاسنترهای ایرانی (${iranianTags.size} دیتاسنتر)",
+                                                color = p.accentGold,
+                                                fontWeight = FontWeight.ExtraBold,
+                                                fontSize = 11.5.sp
                                             )
-                                            if (isSel) {
-                                                Icon(Icons.Outlined.Check, null, tint = p.emerald, modifier = Modifier.size(16.dp))
-                                            }
+                                            Icon(
+                                                imageVector = if (showIranianDcGroup) Icons.Outlined.KeyboardArrowUp else Icons.Outlined.KeyboardArrowDown,
+                                                contentDescription = null,
+                                                tint = p.accentGold,
+                                                modifier = Modifier.size(18.dp)
+                                            )
+                                        }
+                                        if (showIranianDcGroup) {
+                                            iranianTags.forEach { DcPickRow(it) }
                                         }
                                     }
                                 }

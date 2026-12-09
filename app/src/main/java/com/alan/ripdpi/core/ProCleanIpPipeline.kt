@@ -172,7 +172,7 @@ object ProCleanIpPipeline {
             up.contains("FASTLY") || up.contains("RAILWAY") -> "FASTLY_RAILWAY"
             up.contains("CLOUDFRONT") || up.contains("AWS") -> "CLOUDFRONT"
             up.contains("GCORE") -> "GCORE"
-            up.contains("ARVAN") -> "ARVAN"
+            up.contains("ARVAN") || up.startsWith("IR_") -> "ARVAN"
             up.contains("EDGIO") -> "EDGIO"
             up.contains("BUNNY") -> "BUNNY"
             up.contains("GOOGLE") || up.contains("GCP") -> "GOOGLE_GCP"
@@ -193,7 +193,7 @@ object ProCleanIpPipeline {
         val raw = CleanIpScannerEngine.createProtectedRawSocket()
         raw.tcpNoDelay = true
         raw.soTimeout = timeoutMs
-        raw.connect(InetSocketAddress(ip, port), timeoutMs)
+        raw.connect(InetSocketAddress(java.net.InetAddress.getByName(ip.removeSurrounding("[", "]")), port), timeoutMs)
         val tcpMs = (SystemClock.elapsedRealtime() - t0).toInt().coerceAtLeast(1)
         val wrapped = if (masks.isNotEmpty()) FinalMaskFragmentEngine.wrapSocket(raw, masks) else raw
         return wrapped to tcpMs
@@ -207,7 +207,12 @@ object ProCleanIpPipeline {
             transport.port,
             true
         ) as SSLSocket
-        ssl.soTimeout = timeoutMs
+        ssl.soTimeout = maxOf(timeoutMs, 2000)
+        try {
+            val avail = ssl.supportedProtocols.filter { it == "TLSv1.3" || it == "TLSv1.2" }
+            if (avail.isNotEmpty()) ssl.enabledProtocols = avail.toTypedArray()
+        } catch (_: Throwable) {
+        }
         val cleanSni = sni.trim()
         if (cleanSni.isNotEmpty() && !cleanSni.all { it.isDigit() || it == '.' || it == ':' }) {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
@@ -337,7 +342,17 @@ object ProCleanIpPipeline {
                     }
                 } else {
                     val (raw, tcpMs) = openTransportSocket(ip, port, timeoutMs, plan.effectiveMasks)
-                    val (ssl, tlsMs) = upgradeToTls(raw, effSni, timeoutMs)
+                    val (ssl, tlsMs) = try {
+                        upgradeToTls(raw, effSni, timeoutMs)
+                    } catch (firstErr: Throwable) {
+                        if (sni.isBlank() && normalizeCdnKey(options.platform) == "AKAMAI" && effSni != "www.akamai.com") {
+                            try { raw.close() } catch (_: Throwable) {}
+                            val (raw2, _) = openTransportSocket(ip, port, timeoutMs, plan.effectiveMasks)
+                            upgradeToTls(raw2, "www.akamai.com", timeoutMs)
+                        } else {
+                            throw firstErr
+                        }
+                    }
                     sock = ssl
                     val dt = (SystemClock.elapsedRealtime() - t0).toInt().coerceAtLeast(1)
                     rtts.add(dt)

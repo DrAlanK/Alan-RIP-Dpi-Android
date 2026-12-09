@@ -274,7 +274,34 @@ data class ProCleanIpScanOptions(
     val enableSpeedTest: Boolean = false,
     val speedTestProfileIndex: Int = -1,
     val maxDownloadKb: Int = 256,
-    val maxUploadKb: Int = 64
+    val maxUploadKb: Int = 64,
+    val maxCandidates: Int = 320
+)
+
+data class ScannerPrefs(
+    val selectedPlatform: String = "CLOUDFLARE",
+    val sourceMode: String = "github",
+    val customTargets: String = "104.16.0.0/20\n172.64.0.0/20\n188.114.96.0/22",
+    val portsCsv: String = "443",
+    val customSni: String = "",
+    val maxResults: Int = 0,
+    val maxCandidates: Int = 320,
+    val gentleMode: Boolean = false,
+    val workers: Int = 18,
+    val timeoutMs: Int = 1800,
+    val probeCount: Int = 2,
+    val delayMs: Int = 0,
+    val requireCertMatch: Boolean = false,
+    val requireColo: Boolean = false,
+    val requireWs: Boolean = false,
+    val fragmentEnabled: Boolean = false,
+    val finalmaskJson: String = """{"tcp":[{"type":"fragment","settings":{"packets":"tlshello","length":"10-20","delay":"5-15"}}]}""",
+    val enableSpeedTest: Boolean = false,
+    val speedTestProfileIdx: Int = -1,
+    val maxDownloadKb: Int = 256,
+    val maxUploadKb: Int = 64,
+    val dohTestDomain: String = "github.com",
+    val dnsChainAntiDpi: Boolean = false
 )
 
 data class CleanIpScanState(
@@ -455,6 +482,14 @@ interface AlanEngineController {
     val cleanIpState: StateFlow<CleanIpScanState>
         get() = MutableStateFlow(CleanIpScanState())
 
+    val cleanIpLogs: StateFlow<List<String>>
+        get() = MutableStateFlow(emptyList())
+
+    val scannerPrefs: StateFlow<ScannerPrefs>
+        get() = MutableStateFlow(ScannerPrefs())
+
+    fun saveScannerPrefs(prefs: ScannerPrefs) {}
+
     fun activateAutoModeAndConnect(connectImmediately: Boolean = true) {}
 
     fun startMultiTargetMethodScan(
@@ -555,6 +590,7 @@ interface AlanEngineController {
     fun selectActiveDoh(url: String, connectDohVeilNow: Boolean = false) {}
 
     fun addCustomDohList(rawUrls: String) {}
+    fun addCustomDohListWithScheme(rawUrls: String, defaultScheme: String) { addCustomDohList(rawUrls) }
 
     fun setTunnelOperationMode(mode: String) {}
 

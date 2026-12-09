@@ -69,6 +69,11 @@ class AlanVpnService : VpnService() {
             }
         }
 
+        fun protectRawDatagram(sock: java.net.DatagramSocket): Boolean {
+            val svc = activeInstance ?: return true
+            return try { svc.protect(sock) } catch (_: Throwable) { false }
+        }
+
         fun protectRawFd(fd: Int): Boolean {
             val svc = activeInstance ?: return true
             return try {

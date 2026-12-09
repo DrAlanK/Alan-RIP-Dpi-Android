@@ -58,6 +58,8 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.material.icons.outlined.Menu
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.collectAsState
@@ -139,6 +141,8 @@ fun AlanMainScreen(
     val autoMethodStatus by controller.autoMethodStatus.collectAsState()
     val cleanIpHits by controller.cleanIpHits.collectAsState()
     val cleanIpState by controller.cleanIpState.collectAsState()
+    val cleanIpLogs by controller.cleanIpLogs.collectAsState()
+    val scannerPrefs by controller.scannerPrefs.collectAsState()
     val availableRepoLocations by controller.availableRepoLocations.collectAsState()
     val repoScanReport by controller.repoScanReport.collectAsState()
     val dohServers by controller.dohServers.collectAsState()
@@ -540,6 +544,9 @@ fun AlanMainScreen(
                                 settings = settings,
                                 cleanIpHits = cleanIpHits,
                                 cleanIpState = cleanIpState,
+                                cleanIpLogs = cleanIpLogs,
+                                scannerPrefs = scannerPrefs,
+                                onSaveScannerPrefs = { prefs -> controller.saveScannerPrefs(prefs) },
                                 dohServers = dohServers,
                                 dohScanState = dohScanState,
                                 onStartScan = { srcMode, customRanges, port, maxHits ->
@@ -560,7 +567,8 @@ fun AlanMainScreen(
                                 onStartDohScan = { domain -> controller.startDohScan(domain) },
                                 onStopDohScan = { controller.stopDohScan() },
                                 onSelectActiveDoh = { url, connectNow -> controller.selectActiveDoh(url, connectNow) },
-                                onAddCustomDohUrls = { raw -> controller.addCustomDohList(raw) }
+                                onAddCustomDohUrls = { raw -> controller.addCustomDohList(raw) },
+                                onAddCustomDnsWithScheme = { raw, scheme -> controller.addCustomDohListWithScheme(raw, scheme) }
                             )
                             4 -> GeneralSettingsScreen(
                                 settings = settings,
@@ -644,7 +652,7 @@ fun AlanMainScreen(
                                     .size(orbSizeDp)
                                     .alanInteractiveLiquidGlass(
                                         highlighted = telemetry.isConnected,
-                                        cornerRadius = 21.dp,
+                                        cornerRadius = if (isOrbDockedInHeader && !isDraggingOrb) 13.dp else 21.dp,
                                         accentBorderColor = if (telemetry.isConnected) p.emerald else p.accentGold,
                                         onClick = { glassDockExpanded = true }
                                     )
@@ -675,29 +683,54 @@ fun AlanMainScreen(
                                         }
                                     }
                             ) {
-                                Box(
-                                    contentAlignment = Alignment.Center,
-                                    modifier = Modifier
-                                        .size(30.dp)
-                                        .clip(CircleShape)
-                                        .background(
-                                            if (darkTheme) Color.White.copy(alpha = 0.14f)
-                                            else p.accentGold.copy(alpha = 0.16f)
-                                        )
-                                        .border(
-                                            0.9.dp,
-                                            if (darkTheme) Color.White.copy(alpha = 0.36f) else p.accentGold.copy(alpha = 0.45f),
-                                            CircleShape
-                                        )
-                                ) {
+                                if (isOrbDockedInHeader && !isDraggingOrb) {
+                                    // Docked in top-right header cradle -> Classic Hamburger Menu Icon
                                     Icon(
-                                        imageVector = activeNav.icon,
-                                        contentDescription = activeNav.title,
+                                        imageVector = Icons.Outlined.Menu,
+                                        contentDescription = "منو",
                                         tint = if (telemetry.isConnected) p.emerald else p.accentGold,
-                                        modifier = Modifier.size(17.dp)
+                                        modifier = Modifier.size(21.dp)
                                     )
+                                } else {
+                                    // Dragged freely on screen -> Floating Liquid Glass Assistive Orb
+                                    Box(
+                                        contentAlignment = Alignment.Center,
+                                        modifier = Modifier
+                                            .size(30.dp)
+                                            .clip(CircleShape)
+                                            .background(
+                                                if (darkTheme) Color.White.copy(alpha = 0.14f)
+                                                else p.accentGold.copy(alpha = 0.16f)
+                                            )
+                                            .border(
+                                                0.9.dp,
+                                                if (darkTheme) Color.White.copy(alpha = 0.36f) else p.accentGold.copy(alpha = 0.45f),
+                                                CircleShape
+                                            )
+                                    ) {
+                                        Icon(
+                                            imageVector = activeNav.icon,
+                                            contentDescription = activeNav.title,
+                                            tint = if (telemetry.isConnected) p.emerald else p.accentGold,
+                                            modifier = Modifier.size(17.dp)
+                                        )
+                                    }
                                 }
                             }
+                        }
+
+                        // Tap anywhere outside the menu to dismiss immediately (works in both Docked Hamburger & Floating states)
+                        if (glassDockExpanded) {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .clickable(
+                                        interactionSource = remember { MutableInteractionSource() },
+                                        indication = null
+                                    ) {
+                                        glassDockExpanded = false
+                                    }
+                            )
                         }
 
                         // Expanded State: Detached Draggable & Height-Resizable Liquid Glass Sidebar
