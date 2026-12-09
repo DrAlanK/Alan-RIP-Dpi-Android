@@ -95,6 +95,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.zIndex
 import com.alan.ripdpi.model.APP_NAME
+import com.alan.ripdpi.model.APP_VERSION
 import kotlin.math.hypot
 import kotlin.math.roundToInt
 
@@ -189,7 +190,7 @@ fun AlanMainScreen(
                 GlassNavSpec(0, "خانه", Icons.Outlined.Home),
                 GlassNavSpec(1, "کانفیگ", Icons.Outlined.Description),
                 GlassNavSpec(2, "متدها", Icons.Outlined.Speed),
-                GlassNavSpec(3, "IP/DoH", Icons.Outlined.Radar),
+                GlassNavSpec(3, "IP / DNS", Icons.Outlined.Radar),
                 GlassNavSpec(4, "تنظیمات", Icons.Outlined.Settings),
                 GlassNavSpec(5, "Xray", Icons.Outlined.Tune),
                 GlassNavSpec(6, "لاگ", Icons.Outlined.Terminal),
@@ -288,14 +289,15 @@ fun AlanMainScreen(
                                     .size(orbSizeDp)
                                     .then(
                                         when {
-                                            // Docked & Expanded: solid opaque rounded close button (zero circle underneath)
+                                            // Docked & Expanded: solid opaque button matching top bar EN/Theme obsidian tone
                                             isOrbDockedInHeader && !isDraggingOrb && glassDockExpanded -> Modifier
-                                                .clip(RoundedCornerShape(12.dp))
-                                                .background(p.surfaceBg)
+                                                .shadow(elevation = 6.dp, shape = RoundedCornerShape(13.dp), clip = false)
+                                                .clip(RoundedCornerShape(13.dp))
+                                                .background(if (darkTheme) Color(0xFF171C26) else p.surfaceBg)
                                                 .border(
                                                     width = 1.dp,
-                                                    color = p.accentGold.copy(alpha = 0.40f),
-                                                    shape = RoundedCornerShape(12.dp)
+                                                    color = p.cardBorder,
+                                                    shape = RoundedCornerShape(13.dp)
                                                 )
                                                 .clickable { glassDockExpanded = false }
                                             // Docked & Collapsed: empty transparent slot so the opaque hamburger button sits cleanly with NO circle behind it
@@ -677,15 +679,15 @@ fun AlanMainScreen(
                                     .size(orbSizeDp)
                                     .then(
                                         if (isOrbDockedInHeader && !isDraggingOrb) {
-                                            // Solid, fully opaque classic hamburger button (zero transparency)
+                                            // Solid, fully opaque classic hamburger button matching top-bar EN & Theme buttons
                                             Modifier
-                                                .shadow(elevation = 4.dp, shape = RoundedCornerShape(12.dp), clip = false)
-                                                .clip(RoundedCornerShape(12.dp))
-                                                .background(p.surfaceBg)
+                                                .shadow(elevation = 6.dp, shape = RoundedCornerShape(13.dp), clip = false)
+                                                .clip(RoundedCornerShape(13.dp))
+                                                .background(if (darkTheme) Color(0xFF171C26) else p.surfaceBg)
                                                 .border(
                                                     width = 1.dp,
-                                                    color = if (telemetry.isConnected) p.emerald.copy(alpha = 0.55f) else p.accentGold.copy(alpha = 0.36f),
-                                                    shape = RoundedCornerShape(12.dp)
+                                                    color = if (telemetry.isConnected) p.emerald.copy(alpha = 0.45f) else p.cardBorder,
+                                                    shape = RoundedCornerShape(13.dp)
                                                 )
                                                 .clickable { glassDockExpanded = true }
                                         } else {
@@ -761,19 +763,24 @@ fun AlanMainScreen(
                             }
                         }
 
-                        // 1) DOCKED HAMBURGER MODE: Dimmed tap-anywhere-outside scrim + Wide Standard Drawer attached flush to top app bar
+                        // 1) DOCKED HAMBURGER MODE: Deep-Obsidian Harmonized Drawer flush with Top App Bar + Tap-Outside Dismiss
                         val topBarBottomPx = headerSlotY + orbSizePx + topBarVPadPx
                         val topBarBottomDp = with(density) { topBarBottomPx.toDp() }
-                        val drawerWidthDp = (rootWidthDp * 0.72f).coerceIn(232.dp, 282.dp)
-                        val drawerBg = p.surfaceBg
-                        val drawerBorder = p.accentGold.copy(alpha = 0.24f)
+                        val drawerWidthDp = (rootWidthDp * 0.70f).coerceIn(228.dp, 276.dp)
+                        val drawerBgBrush = if (darkTheme) {
+                            Brush.verticalGradient(listOf(Color(0xFF141821), Color(0xFF10141C), Color(0xFF0E1219)))
+                        } else {
+                            Brush.verticalGradient(listOf(Color(0xFFEAF0F8), Color(0xFFE4ECF6), Color(0xFFDCE5F2)))
+                        }
+                        val drawerHairline = if (darkTheme) Color(0xFF262E3D) else p.cardBorder
+                        val drawerItemIconBg = if (darkTheme) Color(0xFF1A202D) else p.subtleBg
 
                         if (glassDockExpanded && isOrbDockedInHeader) {
                             Box(
                                 modifier = Modifier
                                     .fillMaxSize()
                                     .padding(top = topBarBottomDp)
-                                    .background(Color.Black.copy(alpha = if (darkTheme) 0.48f else 0.28f))
+                                    .background(Color.Black.copy(alpha = if (darkTheme) 0.54f else 0.28f))
                                     .clickable(
                                         interactionSource = remember { MutableInteractionSource() },
                                         indication = null
@@ -781,7 +788,7 @@ fun AlanMainScreen(
                                         glassDockExpanded = false
                                     }
                             )
-                            // Also allow tapping anywhere on the top bar outside the button to dismiss
+                            // Allow tapping anywhere on the top bar outside the close button to dismiss
                             Box(
                                 modifier = Modifier
                                     .fillMaxWidth()
@@ -798,173 +805,225 @@ fun AlanMainScreen(
                         AnimatedVisibility(
                             visible = glassDockExpanded && isOrbDockedInHeader,
                             enter = slideInHorizontally(
-                                animationSpec = tween(210),
+                                animationSpec = tween(200),
                                 initialOffsetX = { fullW -> if (isRtl) fullW else -fullW }
-                            ) + fadeIn(tween(150)),
+                            ) + fadeIn(tween(140)),
                             exit = slideOutHorizontally(
-                                animationSpec = tween(180),
+                                animationSpec = tween(175),
                                 targetOffsetX = { fullW -> if (isRtl) fullW else -fullW }
-                            ) + fadeOut(tween(130)),
+                            ) + fadeOut(tween(120)),
                             modifier = Modifier
                                 .align(if (isRtl) Alignment.TopEnd else Alignment.TopStart)
                                 .padding(top = topBarBottomDp)
                         ) {
                             val drawerShape = if (isRtl) {
-                                RoundedCornerShape(topStart = 0.dp, topEnd = 0.dp, bottomStart = 20.dp, bottomEnd = 0.dp)
+                                RoundedCornerShape(topStart = 0.dp, topEnd = 0.dp, bottomStart = 18.dp, bottomEnd = 0.dp)
                             } else {
-                                RoundedCornerShape(topStart = 0.dp, topEnd = 0.dp, bottomStart = 0.dp, bottomEnd = 20.dp)
+                                RoundedCornerShape(topStart = 0.dp, topEnd = 0.dp, bottomStart = 0.dp, bottomEnd = 18.dp)
                             }
-                            CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
-                                Column(
-                                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                            CompositionLocalProvider(
+                                LocalLayoutDirection provides if (isRtl) LayoutDirection.Rtl else LayoutDirection.Ltr
+                            ) {
+                                Box(
                                     modifier = Modifier
                                         .width(drawerWidthDp)
                                         .fillMaxHeight()
-                                        .shadow(elevation = 18.dp, shape = drawerShape, clip = false)
+                                        .shadow(elevation = 20.dp, shape = drawerShape, clip = false)
                                         .clip(drawerShape)
-                                        .background(drawerBg)
-                                        .border(1.dp, drawerBorder, drawerShape)
+                                        .background(drawerBgBrush)
                                         .clickable(
                                             interactionSource = remember { MutableInteractionSource() },
                                             indication = null
                                         ) { /* consume clicks inside drawer */ }
-                                        .padding(horizontal = 12.dp, vertical = 12.dp)
                                 ) {
-                                    // Drawer Header
-                                    Row(
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.SpaceBetween,
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .padding(horizontal = 4.dp, vertical = 2.dp)
-                                    ) {
-                                        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                                            Text(
-                                                text = "منوی بخش‌ها",
-                                                color = p.accentGold,
-                                                fontWeight = FontWeight.ExtraBold,
-                                                fontSize = 14.sp
-                                            )
-                                            Text(
-                                                text = if (telemetry.isConnected) "متصل • ${telemetry.activeVectorId.ifBlank { "فعال" }}" else "آماده اتصال • v2.7.1",
-                                                color = if (telemetry.isConnected) p.emerald else p.textMuted,
-                                                fontWeight = FontWeight.SemiBold,
-                                                fontSize = 10.sp
-                                            )
-                                        }
-                                        Box(
-                                            contentAlignment = Alignment.Center,
-                                            modifier = Modifier
-                                                .size(32.dp)
-                                                .clip(RoundedCornerShape(10.dp))
-                                                .background(p.subtleBg)
-                                                .border(0.9.dp, drawerBorder, RoundedCornerShape(10.dp))
-                                                .clickable { glassDockExpanded = false }
-                                        ) {
-                                            Icon(
-                                                imageVector = Icons.Outlined.Close,
-                                                contentDescription = "بستن",
-                                                tint = p.textPrimary,
-                                                modifier = Modifier.size(16.dp)
-                                            )
-                                        }
-                                    }
-
+                                    // Crisp subtle hairline along top edge and inner edge only (no harsh full yellow box!)
                                     Box(
                                         modifier = Modifier
                                             .fillMaxWidth()
                                             .height(1.dp)
-                                            .background(drawerBorder)
+                                            .align(Alignment.TopCenter)
+                                            .background(drawerHairline.copy(alpha = 0.75f))
+                                    )
+                                    Box(
+                                        modifier = Modifier
+                                            .fillMaxHeight()
+                                            .width(1.dp)
+                                            .align(Alignment.CenterEnd)
+                                            .background(drawerHairline.copy(alpha = 0.85f))
                                     )
 
-                                    // Full-Width Hamburger Navigation Items
                                     Column(
-                                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                                        verticalArrangement = Arrangement.spacedBy(4.dp),
                                         modifier = Modifier
-                                            .weight(1f)
-                                            .fillMaxWidth()
-                                            .verticalScroll(rememberScrollState())
-                                            .padding(vertical = 4.dp)
+                                            .fillMaxSize()
+                                            .padding(horizontal = 12.dp, vertical = 14.dp)
                                     ) {
-                                        navItems.forEach { nav ->
-                                            val selected = currentTab == nav.index
-                                            Row(
-                                                verticalAlignment = Alignment.CenterVertically,
-                                                horizontalArrangement = Arrangement.spacedBy(11.dp),
-                                                modifier = Modifier
-                                                    .fillMaxWidth()
-                                                    .height(46.dp)
-                                                    .clip(RoundedCornerShape(13.dp))
-                                                    .background(
-                                                        if (selected) p.accentGold.copy(alpha = if (darkTheme) 0.16f else 0.18f)
-                                                        else Color.Transparent
-                                                    )
-                                                    .then(
-                                                        if (selected) Modifier.border(
-                                                            1.dp,
-                                                            p.accentGold.copy(alpha = 0.50f),
-                                                            RoundedCornerShape(13.dp)
-                                                        ) else Modifier
-                                                    )
-                                                    .clickable {
-                                                        selectTab(nav.index)
-                                                        glassDockExpanded = false
-                                                    }
-                                                    .padding(horizontal = 12.dp)
-                                            ) {
-                                                Box(
-                                                    contentAlignment = Alignment.Center,
-                                                    modifier = Modifier
-                                                        .size(30.dp)
-                                                        .clip(RoundedCornerShape(9.dp))
-                                                        .background(
-                                                            if (selected) p.accentGold.copy(alpha = 0.22f)
-                                                            else p.subtleBg
-                                                        )
-                                                ) {
-                                                    Icon(
-                                                        imageVector = nav.icon,
-                                                        contentDescription = nav.title,
-                                                        tint = if (selected) p.accentGold else p.textSecondary,
-                                                        modifier = Modifier.size(18.dp)
-                                                    )
-                                                }
+                                        // Clean Drawer Header (no duplicate X button!)
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .padding(horizontal = 4.dp, vertical = 2.dp)
+                                        ) {
+                                            Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
                                                 Text(
-                                                    text = nav.title,
-                                                    color = if (selected) p.accentGold else p.textPrimary,
-                                                    fontWeight = if (selected) FontWeight.ExtraBold else FontWeight.SemiBold,
-                                                    fontSize = 13.sp,
-                                                    maxLines = 1,
-                                                    overflow = TextOverflow.Ellipsis,
-                                                    modifier = Modifier.weight(1f)
+                                                    text = "منوی بخش‌ها",
+                                                    color = p.textPrimary,
+                                                    fontFamily = VazirmatnFontFamily,
+                                                    fontWeight = FontWeight.ExtraBold,
+                                                    fontSize = 14.sp
                                                 )
-                                                if (selected) {
+                                                Row(
+                                                    verticalAlignment = Alignment.CenterVertically,
+                                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                                ) {
                                                     Box(
                                                         modifier = Modifier
-                                                            .size(7.dp)
+                                                            .size(6.5.dp)
                                                             .clip(CircleShape)
-                                                            .background(if (telemetry.isConnected) p.emerald else p.accentGold)
+                                                            .background(
+                                                                when {
+                                                                    telemetry.isConnected -> p.emerald
+                                                                    telemetry.isConnecting -> p.accentGold
+                                                                    else -> p.textMuted.copy(alpha = 0.55f)
+                                                                }
+                                                            )
+                                                    )
+                                                    Text(
+                                                        text = if (telemetry.isConnected) {
+                                                            "متصل • ${telemetry.activeVectorId.ifBlank { "فعال" }}"
+                                                        } else {
+                                                            "آماده اتصال"
+                                                        },
+                                                        color = if (telemetry.isConnected) p.emerald else p.textMuted,
+                                                        fontFamily = VazirmatnFontFamily,
+                                                        fontWeight = FontWeight.Medium,
+                                                        fontSize = 10.5.sp
+                                                    )
+                                                }
+                                            }
+
+                                            Box(
+                                                contentAlignment = Alignment.Center,
+                                                modifier = Modifier
+                                                    .alanNeuInset(cornerRadius = 8.dp)
+                                                    .padding(horizontal = 8.dp, vertical = 4.dp)
+                                            ) {
+                                                LtrContent {
+                                                    Text(
+                                                        text = "v$APP_VERSION",
+                                                        color = p.accentGold,
+                                                        fontFamily = VazirmatnFontFamily,
+                                                        fontWeight = FontWeight.Bold,
+                                                        fontSize = 10.sp
                                                     )
                                                 }
                                             }
                                         }
-                                    }
 
-                                    Box(
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .height(1.dp)
-                                            .background(drawerBorder)
-                                    )
-                                    Text(
-                                        text = "برای تبدیل به نوار شیشه‌ای شناور، دکمه منو را بکشید",
-                                        color = p.textMuted,
-                                        fontSize = 9.5.sp,
-                                        textAlign = TextAlign.Center,
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .padding(vertical = 2.dp)
-                                    )
+                                        Box(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .padding(vertical = 6.dp)
+                                                .height(1.dp)
+                                                .background(drawerHairline.copy(alpha = 0.55f))
+                                        )
+
+                                        // Harmonized Neumorphic Navigation Rows
+                                        Column(
+                                            verticalArrangement = Arrangement.spacedBy(5.dp),
+                                            modifier = Modifier
+                                                .weight(1f)
+                                                .fillMaxWidth()
+                                                .verticalScroll(rememberScrollState())
+                                        ) {
+                                            navItems.forEach { nav ->
+                                                val selected = currentTab == nav.index
+                                                Row(
+                                                    verticalAlignment = Alignment.CenterVertically,
+                                                    horizontalArrangement = Arrangement.spacedBy(11.dp),
+                                                    modifier = Modifier
+                                                        .fillMaxWidth()
+                                                        .height(45.dp)
+                                                        .then(
+                                                            if (selected) {
+                                                                Modifier
+                                                                    .alanNeuInset(cornerRadius = 13.dp, accented = true)
+                                                                    .border(
+                                                                        width = 0.9.dp,
+                                                                        color = p.accentGold.copy(alpha = if (darkTheme) 0.34f else 0.42f),
+                                                                        shape = RoundedCornerShape(13.dp)
+                                                                    )
+                                                            } else {
+                                                                Modifier.clip(RoundedCornerShape(13.dp))
+                                                            }
+                                                        )
+                                                        .clickable {
+                                                            selectTab(nav.index)
+                                                            glassDockExpanded = false
+                                                        }
+                                                        .padding(horizontal = 10.dp)
+                                                ) {
+                                                    Box(
+                                                        contentAlignment = Alignment.Center,
+                                                        modifier = Modifier
+                                                            .size(31.dp)
+                                                            .clip(RoundedCornerShape(9.dp))
+                                                            .background(
+                                                                if (selected) p.accentGold.copy(alpha = if (darkTheme) 0.16f else 0.18f)
+                                                                else drawerItemIconBg
+                                                            )
+                                                    ) {
+                                                        Icon(
+                                                            imageVector = nav.icon,
+                                                            contentDescription = nav.title,
+                                                            tint = if (selected) p.accentGold else p.textSecondary,
+                                                            modifier = Modifier.size(17.dp)
+                                                        )
+                                                    }
+                                                    Text(
+                                                        text = nav.title,
+                                                        color = if (selected) p.accentGold else p.textPrimary,
+                                                        fontFamily = VazirmatnFontFamily,
+                                                        fontWeight = if (selected) FontWeight.ExtraBold else FontWeight.Medium,
+                                                        fontSize = 12.8.sp,
+                                                        maxLines = 1,
+                                                        overflow = TextOverflow.Ellipsis,
+                                                        modifier = Modifier.weight(1f)
+                                                    )
+                                                    if (selected) {
+                                                        Box(
+                                                            modifier = Modifier
+                                                                .width(3.5.dp)
+                                                                .height(18.dp)
+                                                                .clip(CircleShape)
+                                                                .background(if (telemetry.isConnected) p.emerald else p.accentGold)
+                                                        )
+                                                    }
+                                                }
+                                            }
+                                        }
+
+                                        Box(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .padding(top = 4.dp, bottom = 5.dp)
+                                                .height(1.dp)
+                                                .background(drawerHairline.copy(alpha = 0.45f))
+                                        )
+                                        Text(
+                                            text = "برای حالت نوار شیشه‌ای شناور، دکمه منو را بکشید",
+                                            color = p.textMuted.copy(alpha = 0.85f),
+                                            fontFamily = VazirmatnFontFamily,
+                                            fontWeight = FontWeight.Normal,
+                                            fontSize = 9.5.sp,
+                                            textAlign = TextAlign.Center,
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .padding(bottom = 2.dp)
+                                        )
+                                    }
                                 }
                             }
                         }

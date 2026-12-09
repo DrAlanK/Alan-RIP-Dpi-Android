@@ -3,7 +3,7 @@ package com.alan.ripdpi.model
 import java.util.Locale
 
 const val APP_NAME = "Alan-RIP-Dpi"
-const val APP_VERSION = "2.7.1"
+const val APP_VERSION = "2.7.2"
 
 enum class EngineState {
     CONNECTED,
