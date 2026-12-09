@@ -60,6 +60,9 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.material.icons.outlined.Menu
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.collectAsState
@@ -283,26 +286,48 @@ fun AlanMainScreen(
                                 contentAlignment = Alignment.Center,
                                 modifier = Modifier
                                     .size(orbSizeDp)
-                                    .alanNeuInset(cornerRadius = 21.dp, accented = isDraggingOrb && nearHeaderSlot)
-                                    .border(
-                                        width = if (isDraggingOrb && nearHeaderSlot) 1.8.dp else 1.dp,
-                                        color = if (isDraggingOrb && nearHeaderSlot) p.accentGold else p.accentGold.copy(alpha = 0.25f),
-                                        shape = CircleShape
+                                    .then(
+                                        when {
+                                            // Docked & Expanded: solid opaque rounded close button (zero circle underneath)
+                                            isOrbDockedInHeader && !isDraggingOrb && glassDockExpanded -> Modifier
+                                                .clip(RoundedCornerShape(12.dp))
+                                                .background(p.surfaceBg)
+                                                .border(
+                                                    width = 1.dp,
+                                                    color = p.accentGold.copy(alpha = 0.40f),
+                                                    shape = RoundedCornerShape(12.dp)
+                                                )
+                                                .clickable { glassDockExpanded = false }
+                                            // Docked & Collapsed: empty transparent slot so the opaque hamburger button sits cleanly with NO circle behind it
+                                            isOrbDockedInHeader && !isDraggingOrb -> Modifier
+                                            // Detached or Dragging: show magnetic circular drop cradle
+                                            else -> Modifier
+                                                .alanNeuInset(cornerRadius = 21.dp, accented = isDraggingOrb && nearHeaderSlot)
+                                                .border(
+                                                    width = if (isDraggingOrb && nearHeaderSlot) 1.8.dp else 1.dp,
+                                                    color = if (isDraggingOrb && nearHeaderSlot) p.accentGold else p.accentGold.copy(alpha = 0.25f),
+                                                    shape = CircleShape
+                                                )
+                                                .clickable {
+                                                    isOrbDockedInHeader = true
+                                                    glassDockExpanded = !glassDockExpanded
+                                                }
+                                        }
                                     )
-                                    .clickable {
-                                        isOrbDockedInHeader = true
-                                        glassDockExpanded = !glassDockExpanded
-                                    }
                             ) {
-                                if (!isOrbDockedInHeader || glassDockExpanded) {
-                                    Box(
-                                        modifier = Modifier
-                                            .size(8.dp)
-                                            .clip(CircleShape)
-                                            .background(
-                                                if (isDraggingOrb && nearHeaderSlot) p.accentGold
-                                                else p.textMuted.copy(alpha = 0.35f)
-                                            )
+                                if (isOrbDockedInHeader && !isDraggingOrb && glassDockExpanded) {
+                                    Icon(
+                                        imageVector = Icons.Outlined.Close,
+                                        contentDescription = "بستن منو",
+                                        tint = p.accentGold,
+                                        modifier = Modifier.size(20.dp)
+                                    )
+                                } else if (!isOrbDockedInHeader || isDraggingOrb) {
+                                    Icon(
+                                        imageVector = Icons.Outlined.Menu,
+                                        contentDescription = "بازگشت منو",
+                                        tint = if (isDraggingOrb && nearHeaderSlot) p.accentGold else p.textMuted.copy(alpha = 0.55f),
+                                        modifier = Modifier.size(17.dp)
                                     )
                                 }
                             }
@@ -650,11 +675,28 @@ fun AlanMainScreen(
                                 contentAlignment = Alignment.Center,
                                 modifier = Modifier
                                     .size(orbSizeDp)
-                                    .alanInteractiveLiquidGlass(
-                                        highlighted = telemetry.isConnected,
-                                        cornerRadius = if (isOrbDockedInHeader && !isDraggingOrb) 13.dp else 21.dp,
-                                        accentBorderColor = if (telemetry.isConnected) p.emerald else p.accentGold,
-                                        onClick = { glassDockExpanded = true }
+                                    .then(
+                                        if (isOrbDockedInHeader && !isDraggingOrb) {
+                                            // Solid, fully opaque classic hamburger button (zero transparency)
+                                            Modifier
+                                                .shadow(elevation = 4.dp, shape = RoundedCornerShape(12.dp), clip = false)
+                                                .clip(RoundedCornerShape(12.dp))
+                                                .background(p.surfaceBg)
+                                                .border(
+                                                    width = 1.dp,
+                                                    color = if (telemetry.isConnected) p.emerald.copy(alpha = 0.55f) else p.accentGold.copy(alpha = 0.36f),
+                                                    shape = RoundedCornerShape(12.dp)
+                                                )
+                                                .clickable { glassDockExpanded = true }
+                                        } else {
+                                            // Detached/Dragged: Floating Liquid Glass Assistive Orb (untouched)
+                                            Modifier.alanInteractiveLiquidGlass(
+                                                highlighted = telemetry.isConnected,
+                                                cornerRadius = 21.dp,
+                                                accentBorderColor = if (telemetry.isConnected) p.emerald else p.accentGold,
+                                                onClick = { glassDockExpanded = true }
+                                            )
+                                        }
                                     )
                                     .pointerInput(containerWidthPx, containerHeightPx, headerSlotX, headerSlotY) {
                                         detectDragGestures(
@@ -719,8 +761,216 @@ fun AlanMainScreen(
                             }
                         }
 
-                        // Tap anywhere outside the menu to dismiss immediately (works in both Docked Hamburger & Floating states)
-                        if (glassDockExpanded) {
+                        // 1) DOCKED HAMBURGER MODE: Dimmed tap-anywhere-outside scrim + Wide Standard Drawer attached flush to top app bar
+                        val topBarBottomPx = headerSlotY + orbSizePx + topBarVPadPx
+                        val topBarBottomDp = with(density) { topBarBottomPx.toDp() }
+                        val drawerWidthDp = (rootWidthDp * 0.72f).coerceIn(232.dp, 282.dp)
+                        val drawerBg = p.surfaceBg
+                        val drawerBorder = p.accentGold.copy(alpha = 0.24f)
+
+                        if (glassDockExpanded && isOrbDockedInHeader) {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .padding(top = topBarBottomDp)
+                                    .background(Color.Black.copy(alpha = if (darkTheme) 0.48f else 0.28f))
+                                    .clickable(
+                                        interactionSource = remember { MutableInteractionSource() },
+                                        indication = null
+                                    ) {
+                                        glassDockExpanded = false
+                                    }
+                            )
+                            // Also allow tapping anywhere on the top bar outside the button to dismiss
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(topBarBottomDp)
+                                    .clickable(
+                                        interactionSource = remember { MutableInteractionSource() },
+                                        indication = null
+                                    ) {
+                                        glassDockExpanded = false
+                                    }
+                            )
+                        }
+
+                        AnimatedVisibility(
+                            visible = glassDockExpanded && isOrbDockedInHeader,
+                            enter = slideInHorizontally(
+                                animationSpec = tween(210),
+                                initialOffsetX = { fullW -> if (isRtl) fullW else -fullW }
+                            ) + fadeIn(tween(150)),
+                            exit = slideOutHorizontally(
+                                animationSpec = tween(180),
+                                targetOffsetX = { fullW -> if (isRtl) fullW else -fullW }
+                            ) + fadeOut(tween(130)),
+                            modifier = Modifier
+                                .align(if (isRtl) Alignment.TopEnd else Alignment.TopStart)
+                                .padding(top = topBarBottomDp)
+                        ) {
+                            val drawerShape = if (isRtl) {
+                                RoundedCornerShape(topStart = 0.dp, topEnd = 0.dp, bottomStart = 20.dp, bottomEnd = 0.dp)
+                            } else {
+                                RoundedCornerShape(topStart = 0.dp, topEnd = 0.dp, bottomStart = 0.dp, bottomEnd = 20.dp)
+                            }
+                            CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
+                                Column(
+                                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                                    modifier = Modifier
+                                        .width(drawerWidthDp)
+                                        .fillMaxHeight()
+                                        .shadow(elevation = 18.dp, shape = drawerShape, clip = false)
+                                        .clip(drawerShape)
+                                        .background(drawerBg)
+                                        .border(1.dp, drawerBorder, drawerShape)
+                                        .clickable(
+                                            interactionSource = remember { MutableInteractionSource() },
+                                            indication = null
+                                        ) { /* consume clicks inside drawer */ }
+                                        .padding(horizontal = 12.dp, vertical = 12.dp)
+                                ) {
+                                    // Drawer Header
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(horizontal = 4.dp, vertical = 2.dp)
+                                    ) {
+                                        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                            Text(
+                                                text = "منوی بخش‌ها",
+                                                color = p.accentGold,
+                                                fontWeight = FontWeight.ExtraBold,
+                                                fontSize = 14.sp
+                                            )
+                                            Text(
+                                                text = if (telemetry.isConnected) "متصل • ${telemetry.activeVectorId.ifBlank { "فعال" }}" else "آماده اتصال • v2.7.1",
+                                                color = if (telemetry.isConnected) p.emerald else p.textMuted,
+                                                fontWeight = FontWeight.SemiBold,
+                                                fontSize = 10.sp
+                                            )
+                                        }
+                                        Box(
+                                            contentAlignment = Alignment.Center,
+                                            modifier = Modifier
+                                                .size(32.dp)
+                                                .clip(RoundedCornerShape(10.dp))
+                                                .background(p.subtleBg)
+                                                .border(0.9.dp, drawerBorder, RoundedCornerShape(10.dp))
+                                                .clickable { glassDockExpanded = false }
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Outlined.Close,
+                                                contentDescription = "بستن",
+                                                tint = p.textPrimary,
+                                                modifier = Modifier.size(16.dp)
+                                            )
+                                        }
+                                    }
+
+                                    Box(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .height(1.dp)
+                                            .background(drawerBorder)
+                                    )
+
+                                    // Full-Width Hamburger Navigation Items
+                                    Column(
+                                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .fillMaxWidth()
+                                            .verticalScroll(rememberScrollState())
+                                            .padding(vertical = 4.dp)
+                                    ) {
+                                        navItems.forEach { nav ->
+                                            val selected = currentTab == nav.index
+                                            Row(
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(11.dp),
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .height(46.dp)
+                                                    .clip(RoundedCornerShape(13.dp))
+                                                    .background(
+                                                        if (selected) p.accentGold.copy(alpha = if (darkTheme) 0.16f else 0.18f)
+                                                        else Color.Transparent
+                                                    )
+                                                    .then(
+                                                        if (selected) Modifier.border(
+                                                            1.dp,
+                                                            p.accentGold.copy(alpha = 0.50f),
+                                                            RoundedCornerShape(13.dp)
+                                                        ) else Modifier
+                                                    )
+                                                    .clickable {
+                                                        selectTab(nav.index)
+                                                        glassDockExpanded = false
+                                                    }
+                                                    .padding(horizontal = 12.dp)
+                                            ) {
+                                                Box(
+                                                    contentAlignment = Alignment.Center,
+                                                    modifier = Modifier
+                                                        .size(30.dp)
+                                                        .clip(RoundedCornerShape(9.dp))
+                                                        .background(
+                                                            if (selected) p.accentGold.copy(alpha = 0.22f)
+                                                            else p.subtleBg
+                                                        )
+                                                ) {
+                                                    Icon(
+                                                        imageVector = nav.icon,
+                                                        contentDescription = nav.title,
+                                                        tint = if (selected) p.accentGold else p.textSecondary,
+                                                        modifier = Modifier.size(18.dp)
+                                                    )
+                                                }
+                                                Text(
+                                                    text = nav.title,
+                                                    color = if (selected) p.accentGold else p.textPrimary,
+                                                    fontWeight = if (selected) FontWeight.ExtraBold else FontWeight.SemiBold,
+                                                    fontSize = 13.sp,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis,
+                                                    modifier = Modifier.weight(1f)
+                                                )
+                                                if (selected) {
+                                                    Box(
+                                                        modifier = Modifier
+                                                            .size(7.dp)
+                                                            .clip(CircleShape)
+                                                            .background(if (telemetry.isConnected) p.emerald else p.accentGold)
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    Box(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .height(1.dp)
+                                            .background(drawerBorder)
+                                    )
+                                    Text(
+                                        text = "برای تبدیل به نوار شیشه‌ای شناور، دکمه منو را بکشید",
+                                        color = p.textMuted,
+                                        fontSize = 9.5.sp,
+                                        textAlign = TextAlign.Center,
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(vertical = 2.dp)
+                                    )
+                                }
+                            }
+                        }
+
+                        // 2) FLOATING GLASS SIDEBAR MODE (Detached / Dragged — 100% Untouched Design)
+                        if (glassDockExpanded && !isOrbDockedInHeader) {
                             Box(
                                 modifier = Modifier
                                     .fillMaxSize()
@@ -735,7 +985,7 @@ fun AlanMainScreen(
 
                         // Expanded State: Detached Draggable & Height-Resizable Liquid Glass Sidebar
                         AnimatedVisibility(
-                            visible = glassDockExpanded,
+                            visible = glassDockExpanded && !isOrbDockedInHeader,
                             enter = fadeIn(tween(150)) + scaleIn(spring(dampingRatio = Spring.DampingRatioLowBouncy, stiffness = Spring.StiffnessMediumLow), initialScale = 0.82f),
                             exit = fadeOut(tween(130)) + scaleOut(tween(130), targetScale = 0.86f),
                             modifier = Modifier.absoluteOffset {
