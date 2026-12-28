@@ -34,6 +34,8 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.lerp // ALAN_PATCH_KIT_V281:orb_theme_imports
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.Paint
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
@@ -268,7 +270,7 @@ fun CenterPowerOrbButton(
 
                 val bubbleTint = when {
                     isDisconnecting -> if (b.colorVariant % 2 == 0) p.danger else p.accentGold
-                    isConnected -> if (b.colorVariant == 0) p.emerald else if (b.colorVariant == 1) Color(0xFF34D399) else p.cardBg
+                    isConnected -> if (b.colorVariant == 0) p.emerald else if (b.colorVariant == 1) lerp(p.emerald, Color.White, 0.30f) else p.cardBg // ALAN_PATCH_KIT_V281:orb_bubble_sync
                     isConnecting -> if (b.colorVariant % 2 == 0) p.accentGold else p.emerald
                     isError -> if (b.colorVariant % 2 == 0) p.danger else p.cardBg
                     else -> if (b.colorVariant == 0) p.accentGold.copy(alpha = 0.82f) else p.cardBg
@@ -350,8 +352,13 @@ fun CenterPowerOrbButton(
                     start = Offset(cx - baseBlobR, cy - baseBlobR),
                     end = Offset(cx + baseBlobR, cy + baseBlobR)
                 )
+                // ALAN_PATCH_KIT_V281:orb_gradient_sync
                 isConnected -> Brush.linearGradient(
-                    colors = listOf(Color(0xFF4ADE80), Color(0xFF10B981), Color(0xFF059669)),
+                    colors = listOf(
+                        lerp(p.emerald, Color.White, 0.28f),
+                        p.emerald,
+                        lerp(p.emerald, Color.Black, 0.28f)
+                    ),
                     start = Offset(cx - baseBlobR, cy - baseBlobR),
                     end = Offset(cx + baseBlobR, cy + baseBlobR)
                 )
@@ -379,9 +386,11 @@ fun CenterPowerOrbButton(
             drawPath(path = blobPath, brush = unifiedBrush)
         }
 
+        // ALAN_PATCH_KIT_V281:orb_contrast_sync
         val contentColor = when {
             isDisconnecting || isError -> Color.White
-            isConnected || isConnecting -> Color(0xFF08130E)
+            isConnected -> if (p.emerald.luminance() > 0.45f) Color(0xFF0F172A) else Color.White
+            isConnecting -> if (p.accentGold.luminance() > 0.45f) Color(0xFF0F172A) else Color.White
             else -> p.textPrimary
         }
 

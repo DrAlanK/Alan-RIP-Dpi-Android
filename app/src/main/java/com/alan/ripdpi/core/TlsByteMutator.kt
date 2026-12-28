@@ -4,6 +4,7 @@ import com.alan.ripdpi.model.BypassVector
 import java.io.ByteArrayOutputStream
 import java.io.OutputStream
 import java.net.Socket
+import java.util.concurrent.locks.LockSupport // ALAN_V290_P2:park_nanos_import
 import java.util.Locale
 import kotlin.random.Random
 
@@ -728,6 +729,20 @@ object TlsByteMutator {
         val offsets = inspectClientHello(chRecord)
         val hsBody = chRecord.copyOfRange(5, chRecord.size)
 
+        // ALAN_V290_P2:novel_vector_dispatch
+        if (vector.hybridMode == "hs_header_tear_v1" && hsBody.size >= 44) {
+            return transmitHsHeaderTearV30(sock, out, chRecord, hsBody, offsets)
+        }
+
+        if (vector.hybridMode == "header_straddle_v1" && hsBody.size >= 44) {
+            return transmitHeaderStraddleV29(sock, out, hsBody, offsets)
+        }
+
+        // Fix Flight 1 for VEC-25 / VEC-28 (previously fell through to unsplit send on Flight 1)
+        if (vector.hybridMode in setOf("multiflight_asymmetric_0x17", "anti_16kb_flow_stall") && hsBody.size >= 44) {
+            return transmitHeaderStraddleV29(sock, out, hsBody, offsets)
+        }
+
         if (vector.hybridMode == "fastpath_nic_offload_bypass" && hsBody.size >= 48) {
             return transmitFastpathNicOffloadBypass(sock, out, nativeFd, hsBody, offsets, vector)
         }
@@ -1103,6 +1118,162 @@ object TlsByteMutator {
     }
 
 
+    // ALAN_V290_P2:v30_v29_implementations
+    private fun parkSafeMs(ms: Long) {
+        if (ms <= 0L) return
+        val cappedNanos = ms.coerceAtMost(12L) * 1_000_000L
+        LockSupport.parkNanos(cappedNanos)
+    }
+
+    /**
+     * VEC-30 (2-Byte Handshake-Header Tear — RFC 8446 compliant):
+     * - Record 1 is strictly 7 bytes: [16 03 01 00 02] + hsBody[0:2] (0x01 + length MSB).
+     *   Defeats DPIs triggering on `rec[0]==0x16 && rec[5]==0x01 && recLen>=43`.
+     * - Record 2 starts mid-24bit-length (byte 5 is NOT 0x01).
+     * - Records 2..5 split dynamically across parsed SNI hostname and KeyShare/PQ extension pivot.
+     * - Zero OOB, zero empty records, zero SO_SNDBUF/SO_RCVBUF locking.
+     */
+    private fun transmitHsHeaderTearV30(
+        sock: Socket,
+        out: OutputStream,
+        chRecord: ByteArray,
+        hsBody: ByteArray,
+        offsets: ClientHelloInfo
+    ): Pair<Int, String> {
+        try { sock.tcpNoDelay = true } catch (_: Throwable) {}
+        val total = hsBody.size
+        val hasSni = offsets.isValidCh && offsets.sniNamePos > 9 && offsets.sniNameLen > 1 &&
+            (offsets.sniNamePos + offsets.sniNameLen) <= chRecord.size
+
+        val hsSniStart = if (hasSni) (offsets.sniNamePos - 5).coerceIn(6, total - 6) else minOf(38, total / 3)
+        val hsSniEnd = if (hasSni) (offsets.sniNamePos + offsets.sniNameLen - 5).coerceIn(hsSniStart + 2, total - 2) else minOf(hsSniStart + 20, total - 2)
+        val hsSniMid = ((hsSniStart + hsSniEnd) / 2).coerceIn(hsSniStart + 1, hsSniEnd - 1)
+
+        val hEndAbs = if (hasSni) (offsets.sniNamePos + offsets.sniNameLen) else minOf(chRecord.size - 8, 96)
+        val ksAbs = when {
+            offsets.keyShareExtPos > hEndAbs -> offsets.keyShareExtPos
+            offsets.supVerExtPos > hEndAbs -> offsets.supVerExtPos
+            else -> locateKeyshareOrExtPivot(chRecord, hEndAbs)
+        }
+        val hsKsPivot = (ksAbs - 5).coerceIn(hsSniEnd + 1, (total - 2).coerceAtLeast(hsSniEnd + 1))
+
+        val p1 = 2 // Strictly 2 bytes -> 7-byte TLS Record 1
+        val p2 = maxOf(p1 + 4, hsSniStart + 2).coerceAtMost(total - 4)
+        val p3 = maxOf(p2 + 1, hsSniMid).coerceAtMost(total - 3)
+        val p4 = maxOf(p3 + 1, hsKsPivot).coerceAtMost(total - 1)
+
+        val chunkSizes = ArrayList<Int>(4).apply {
+            add(p1)
+            if (p2 > p1) add(p2 - p1)
+            if (p3 > p2) add(p3 - p2)
+            if (p4 > p3) add(p4 - p3)
+        }
+        val frames = reframeHandshakeChunks(
+            hsBody = hsBody,
+            chunkSizes = chunkSizes,
+            version = 0x0301,
+            alternatingVersions = intArrayOf(0x0301, 0x0303)
+        )
+
+        var totalSent = 0
+        for (i in frames.indices) {
+            val fr = frames[i]
+            out.write(fr)
+            out.flush()
+            totalSent += fr.size
+            if (i == 0 && frames.size > 1) {
+                parkSafeMs(2L)
+            } else if (i in 1 until (frames.size - 1)) {
+                parkSafeMs(1L)
+            }
+        }
+        return totalSent to "HS-Tear2B(${frames.size}F, R1=${frames.firstOrNull()?.size ?: 0}B, ${totalSent}B)"
+    }
+
+    /**
+     * VEC-29 (Multi-Record Dynamic SNI Split + Cross-Layer 5-Byte TLS Header Straddle):
+     * - Reframes hsBody into 4 legal non-empty TLS records splitting strictly inside dynamic SNI.
+     * - Cuts TCP writes INSIDE each 5-byte TLS record header at offsets (3, 4, 2) so Segment 0
+     *   carries [16 03 01] separately from the 16-bit record length field.
+     * - Zero OOB, zero empty records, zero SO_SNDBUF/SO_RCVBUF locking.
+     */
+    private fun transmitHeaderStraddleV29(
+        sock: Socket,
+        out: OutputStream,
+        hsBody: ByteArray,
+        offsets: ClientHelloInfo
+    ): Pair<Int, String> {
+        try { sock.tcpNoDelay = true } catch (_: Throwable) {}
+        val total = hsBody.size
+        val hasSni = offsets.isValidCh && offsets.sniNamePos > 9 && offsets.sniNameLen > 1 &&
+            (offsets.sniNamePos + offsets.sniNameLen - 5) <= total
+
+        val chunkSizes = if (hasSni) {
+            val hsS = (offsets.sniNamePos - 5).coerceIn(4, total - 6)
+            val hsE = (offsets.sniNamePos + offsets.sniNameLen - 5).coerceIn(hsS + 3, total - 2)
+            val c1 = (hsS + 1).coerceAtMost(hsE - 2)
+            val dotRel = (offsets.sniFirstDotPos - 5)
+            val c2 = if (dotRel in (c1 + 1) until (hsE - 1)) {
+                dotRel + 1
+            } else {
+                ((c1 + hsE) / 2).coerceIn(c1 + 1, hsE - 1)
+            }
+            val c3 = (hsE - 1).coerceAtLeast(c2 + 1).coerceAtMost(total - 1)
+            listOf(c1, c2 - c1, c3 - c2)
+        } else {
+            listOf(39, 17, 29)
+        }
+
+        val frames = reframeHandshakeChunks(
+            hsBody = hsBody,
+            chunkSizes = chunkSizes,
+            version = 0x0301,
+            alternatingVersions = intArrayOf(0x0301, 0x0303)
+        )
+
+        if (frames.size <= 1) {
+            val f0 = frames.firstOrNull() ?: return 0 to "Straddle-Empty"
+            out.write(f0)
+            out.flush()
+            return f0.size to "Straddle-1F(${f0.size}B)"
+        }
+
+        val cutPattern = intArrayOf(3, 4, 2)
+        val cuts = IntArray(frames.size) { idx ->
+            val target = cutPattern[idx % cutPattern.size]
+            if (frames[idx].size > target) target else maxOf(1, frames[idx].size / 2)
+        }
+
+        var totalSent = 0
+        // Segment 0: torn 3-byte header [16 03 01] of Record 0
+        out.write(frames[0], 0, cuts[0])
+        out.flush()
+        totalSent += cuts[0]
+        parkSafeMs(2L)
+
+        // Intermediate segments: remainder of Record i + torn header prefix of Record i+1
+        for (i in 0 until (frames.size - 1)) {
+            val remLen = frames[i].size - cuts[i]
+            val nextPrefix = cuts[i + 1]
+            val seg = ByteArray(remLen + nextPrefix)
+            System.arraycopy(frames[i], cuts[i], seg, 0, remLen)
+            System.arraycopy(frames[i + 1], 0, seg, remLen, nextPrefix)
+            out.write(seg)
+            out.flush()
+            totalSent += seg.size
+            parkSafeMs(1L)
+        }
+
+        // Final segment: remaining header byte(s) + body of last record
+        val lastIdx = frames.lastIndex
+        val lastRem = frames[lastIdx].size - cuts[lastIdx]
+        out.write(frames[lastIdx], cuts[lastIdx], lastRem)
+        out.flush()
+        totalSent += lastRem
+
+        return totalSent to "Header-Straddle(${frames.size}F, S0=${cuts[0]}B, ${totalSent}B)"
+    }
+
     private fun sendTcpCutSegments(
         out: OutputStream,
         buf: ByteArray,
@@ -1122,7 +1293,7 @@ object TlsByteMutator {
                 pos = cut
                 val sleepMs = delayMs + if (jitterMaxMs > 0L) Random.nextLong(0L, jitterMaxMs + 1L) else 0L
                 if (sleepMs > 0L) {
-                    try { Thread.sleep(sleepMs) } catch (_: InterruptedException) {}
+                    parkSafeMs(sleepMs)
                 }
             }
         }
@@ -1158,6 +1329,23 @@ object TlsByteMutator {
         val sniMid = (sniStart + sniEnd) / 2
         val sniExt = if (hasSni && offsets.sniExtPos in 6 until sniStart) offsets.sniExtPos else maxOf(6, sniStart - 9)
         val sniDot = if (hasSni && offsets.sniFirstDotPos in (sniStart + 1) until sniEnd) offsets.sniFirstDotPos else sniMid
+
+        // 0. ALAN_V290_P2:reality_v30_v29 — REALITY-safe pure TCP cuts (zero TLS record alteration, zero SO_SNDBUF lock)
+        if (vector.hybridMode == "hs_header_tear_v1") {
+            val ksPivot = when {
+                offsets.keyShareExtPos in (sniEnd + 4) until (totalLen - 8) -> offsets.keyShareExtPos
+                offsets.supVerExtPos in (sniEnd + 4) until (totalLen - 8) -> offsets.supVerExtPos
+                else -> minOf(sniEnd + 32, totalLen - 8)
+            }
+            val cuts = listOf(3, 7, sniStart + 2, sniMid, ksPivot)
+            val sent = sendTcpCutSegments(out, chRecord, cuts, delayMs = 2L, jitterMaxMs = 0L)
+            return sent to "REALITY-Tear2B | ${sent}B"
+        }
+        if (vector.hybridMode == "header_straddle_v1") {
+            val cuts = listOf(3, sniStart + 1, sniDot, sniEnd - 1)
+            val sent = sendTcpCutSegments(out, chRecord, cuts, delayMs = 2L, jitterMaxMs = 0L)
+            return sent to "REALITY-Straddle | ${sent}B"
+        }
 
         // 1. Fragment family (VEC-11, VEC-13, VEC-14, etc.): PQ-SNI focused TCP micro-fragmentation
         if (vector.family == "FRAGMENT" && vector.fragSliceMax > 0) {

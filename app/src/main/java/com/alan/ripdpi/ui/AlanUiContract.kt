@@ -107,7 +107,7 @@ data class EditableConfigFields(
     val hostHeader: String = "",
     val path: String = "/",
     val alpn: String = "http/1.1",
-    val fingerprint: String = "custom_poly",
+    val fingerprint: String = "chrome", // ALAN_PATCH_KIT_V281:valid_fp_editable
     val flow: String = "",
     val publicKey: String = "",
     val shortId: String = "",
@@ -126,7 +126,7 @@ data class EngineSettings(
     val fragmentPackets: String = "tlshello",
     val fragmentLength: String = "5-16",
     val fragmentInterval: String = "2-3",
-    val fingerprint: String = "custom_poly",
+    val fingerprint: String = "chrome", // ALAN_PATCH_KIT_V281:valid_fp_engine
     val alpnOverride: String = "auto",
     val wsEarlyData: Int = 2048,
     val muxEnabled: Boolean = false,
@@ -135,7 +135,7 @@ data class EngineSettings(
     val forwardStrideBytes: Int = 400,
     val strideJitterBytes: Int = 32,
     val tunMtu: Int = 1280,
-    val tunDns: String = "1.1.1.1",
+    val tunDns: String = "8.8.8.8", // ALAN_V290_P1:tun_dns
     val socksPort: Int = 10808,
     val httpPort: Int = 10809,
     val darkTheme: Boolean = true,
@@ -157,9 +157,9 @@ data class EngineSettings(
     val blockAds: Boolean = true,
     val blockQuic: Boolean = true,
     val enableSniffing: Boolean = true,
-    val remoteDns: String = "1.1.1.1",
+    val remoteDns: String = "8.8.8.8", // ALAN_V290_P1:remote_dns_defaults
     val domesticDns: String = "178.22.122.100",
-    val fallbackDns: String = "8.8.8.8",
+    val fallbackDns: String = "94.140.14.14",
     val dnsQueryStrategy: String = "UseIPv4",
     val disableDnsCache: Boolean = false,
     val customDirectDomains: String = "",

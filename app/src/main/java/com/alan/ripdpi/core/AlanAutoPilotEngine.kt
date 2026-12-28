@@ -56,6 +56,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first // ALAN_V290_P1:idle_zero_cpu_import
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -368,7 +369,7 @@ class AlanAutoPilotEngine private constructor(context: Context) : AlanEngineCont
         startSelfHealingWatchdog()
         startMemoryLeakGuard()
         triggerInstantGeoLocationProbes(_profiles.value.filter { it.countryCode == "UN" }, allowMicroTunnelForCdn = false)
-        scope.launch { delay(250L); appendLog("[Alan-RIP-Dpi v2.8.1] Core Ready (${xrayCoreManager.getXrayVersion()})") }
+        scope.launch { delay(250L); appendLog("[Alan-RIP-Dpi v2.9.0] Core Ready (${xrayCoreManager.getXrayVersion()})") }
     }
 
     fun bindVpnPermissionRequester(requester: ((() -> Unit) -> Unit)?) {
@@ -1490,7 +1491,7 @@ class AlanAutoPilotEngine private constructor(context: Context) : AlanEngineCont
                 "fragmentPackets" -> cur = cur.copy(fragmentPackets = v.toString())
                 "fragmentLength" -> cur = cur.copy(fragmentLength = v.toString())
                 "fragmentInterval" -> cur = cur.copy(fragmentInterval = v.toString())
-                "fingerprint" -> cur = cur.copy(fingerprint = v.toString())
+                "fingerprint" -> cur = cur.copy(fingerprint = UriConfigCodec.sanitizeFingerprint(v.toString())) // ALAN_V290_P1:sanitize_patch_fp
                 "alpnOverride" -> cur = cur.copy(alpnOverride = v.toString())
                 "wsEarlyData" -> cur = cur.copy(wsEarlyData = (v as? Number)?.toInt() ?: cur.wsEarlyData)
                 "muxEnabled" -> cur = cur.copy(muxEnabled = v as? Boolean ?: cur.muxEnabled)
@@ -2813,6 +2814,173 @@ class AlanAutoPilotEngine private constructor(context: Context) : AlanEngineCont
                                 basePlan
                             }
 
+                            // ALAN_V290_P3:interleaved_ab_benchmark
+                            val isInterleavedAbBench = targets.size == 1 &&
+                                !autoConnect &&
+                                userSelectedSet.size in 2..3 &&
+                                ("VEC-00" in userSelectedSet || ("VEC-30" in userSelectedSet && "VEC-29" in userSelectedSet))
+
+                            if (isInterleavedAbBench) {
+                                val benchOrder = listOf("VEC-00", "VEC-30", "VEC-29")
+                                val benchVecs = plan.sortedBy { v ->
+                                    val idxOrd = benchOrder.indexOf(v.vectorId.uppercase(Locale.US))
+                                    if (idxOrd >= 0) idxOrd else 100
+                                }
+                                val totalRounds = 20
+                                appendLog("[A/B-Bench] شروع تست یکی‌درمیون ($totalRounds راند) | ترتیب: ${benchVecs.joinToString(" -> ") { it.vectorId }} | هدف: ${prof.name} @ $activeEp:${prof.port}")
+
+                                val laneSpecs = benchVecs.map { prof to activeEp }
+                                val multiSession = try {
+                                    UriConfigCodec.compileMultiLaneProbeSession(laneSpecs, cfg)
+                                } catch (_: Throwable) {
+                                    null
+                                }
+                                if (multiSession != null && multiSession.lanes.size == benchVecs.size) {
+                                    val bridges = ArrayList<FullDuplexMutatorBridge>(benchVecs.size)
+                                    val passCnt = IntArray(benchVecs.size)
+                                    val rstCnt = IntArray(benchVecs.size)
+                                    val tmoCnt = IntArray(benchVecs.size)
+                                    val alertCnt = IntArray(benchVecs.size)
+                                    val stallCnt = IntArray(benchVecs.size)
+                                    val rttLists = Array(benchVecs.size) { ArrayList<Int>(totalRounds) }
+                                    val dlLists = Array(benchVecs.size) { ArrayList<Float>(totalRounds) }
+                                    val ulLists = Array(benchVecs.size) { ArrayList<Float>(totalRounds) }
+
+                                    try {
+                                        for ((lIdx, lane) in multiSession.lanes.withIndex()) {
+                                            val vec = benchVecs[lIdx]
+                                            val br = FullDuplexMutatorBridge(
+                                                listenPort = lane.bridgePort,
+                                                initialRemoteHost = activeEp,
+                                                initialRemotePort = prof.port,
+                                                initialVector = vec,
+                                                initialCustomStride = cfg.forwardStrideBytes,
+                                                initialJitterBytes = cfg.strideJitterBytes,
+                                                initialRawPassthrough = vec.family == "DIRECT",
+                                                initialMethodLocked = true,
+                                                initialWarmPoolMode = "OFF",
+                                                initialPreserveSingleTlsRecord = isRealityProfile(prof),
+                                                onLog = { m -> appendLog(m) }
+                                            )
+                                            activeTempBridges.add(br)
+                                            br.start()
+                                            bridges.add(br)
+                                        }
+
+                                        if (xrayCoreManager.startCore(multiSession.configJson)) {
+                                            waitLocalHttpReady(multiSession.lanes.first().httpPort, 500L)
+
+                                            for (round in 1..totalRounds) {
+                                                if (!isActive) break
+                                                for ((lIdx, lane) in multiSession.lanes.withIndex()) {
+                                                    if (!isActive) break
+                                                    val vec = benchVecs[lIdx]
+                                                    val br = bridges[lIdx]
+                                                    val stepNum = (round - 1) * benchVecs.size + (lIdx + 1)
+                                                    val pct = (6 + (stepNum * 90) / (totalRounds * benchVecs.size)).coerceIn(6, 98)
+                                                    _scanState.value = _scanState.value.copy(
+                                                        percent = pct,
+                                                        summary = "تست یکی‌درمیون راند $round/$totalRounds • ${vec.vectorId} (موفق: ${passCnt[lIdx]}/${round - 1})"
+                                                    )
+
+                                                    br.clearLastWireError()
+                                                    br.dropActiveConnections()
+
+                                                    val pRes = TunnelStreamVerifier.probeTunnelAndGeo(
+                                                        httpPort = lane.httpPort,
+                                                        timeoutMs = 2600L,
+                                                        fetchGeo = false
+                                                    )
+                                                    if (!pRes.ok) {
+                                                        val errTag = br.lastWireError.ifBlank { pRes.detail }
+                                                        when {
+                                                            errTag.contains("TLS_ALERT", true) -> alertCnt[lIdx]++
+                                                            errTag.contains("TIMEOUT", true) -> tmoCnt[lIdx]++
+                                                            else -> rstCnt[lIdx]++
+                                                        }
+                                                        appendLog("[A/B R$round] ${vec.vectorId} FAIL ($errTag)")
+                                                        continue
+                                                    }
+
+                                                    val dlRes = TunnelStreamVerifier.measureSustainedDownloadKbps(lane.httpPort, 5200L)
+                                                    if (!dlRes.ok) {
+                                                        val errTag = br.lastWireError.ifBlank { dlRes.reason }
+                                                        when {
+                                                            errTag.contains("TLS_ALERT", true) -> alertCnt[lIdx]++
+                                                            errTag.contains("STALL", true) -> stallCnt[lIdx]++
+                                                            errTag.contains("TIMEOUT", true) -> tmoCnt[lIdx]++
+                                                            else -> rstCnt[lIdx]++
+                                                        }
+                                                        appendLog("[A/B R$round] ${vec.vectorId} DL-FAIL ($errTag | Ping=${pRes.latencyMs}ms)")
+                                                        continue
+                                                    }
+
+                                                    val ulRes = TunnelStreamVerifier.measureAccurateUploadKbps(lane.httpPort, 5200L)
+                                                    if (!ulRes.ok) {
+                                                        val errTag = br.lastWireError.ifBlank { ulRes.reason }
+                                                        when {
+                                                            errTag.contains("TLS_ALERT", true) -> alertCnt[lIdx]++
+                                                            errTag.contains("TIMEOUT", true) -> tmoCnt[lIdx]++
+                                                            else -> stallCnt[lIdx]++
+                                                        }
+                                                        appendLog("[A/B R$round] ${vec.vectorId} UL-FAIL ($errTag | Ping=${pRes.latencyMs}ms)")
+                                                        continue
+                                                    }
+
+                                                    passCnt[lIdx]++
+                                                    rttLists[lIdx].add(pRes.latencyMs.coerceAtLeast(1))
+                                                    dlLists[lIdx].add(dlRes.kbps)
+                                                    ulLists[lIdx].add(ulRes.kbps)
+                                                }
+                                            }
+                                        }
+                                    } finally {
+                                        xrayCoreManager.stopCore()
+                                        bridges.forEach {
+                                            activeTempBridges.remove(it)
+                                            it.stop()
+                                        }
+                                    }
+
+                                    val cSpec = CountryPaletteRegistry.resolveByCode(prof.countryCode)
+                                    val shownEndpoint = if (useCleanIp) "$activeEp:${prof.port}" else "${prof.host}:${prof.port}"
+                                    for ((lIdx, vec) in benchVecs.withIndex()) {
+                                        val okN = passCnt[lIdx]
+                                        val rtts = rttLists[lIdx].sorted()
+                                        val medPing = if (rtts.isNotEmpty()) rtts[rtts.size / 2] else 0
+                                        val avgDl = if (dlLists[lIdx].isNotEmpty()) dlLists[lIdx].average().toFloat() else 0f
+                                        val avgUl = if (ulLists[lIdx].isNotEmpty()) ulLists[lIdx].average().toFloat() else 0f
+                                        val errSummary = "OK=$okN/$totalRounds | RST=${rstCnt[lIdx]} TMO=${tmoCnt[lIdx]} ALERT=${alertCnt[lIdx]} STALL=${stallCnt[lIdx]}"
+                                        appendLog("[A/B-Summary] ${vec.vectorId}: $errSummary | MedPing=${medPing}ms | DL=${formatByteRate(avgDl)} | UL=${formatByteRate(avgUl)}")
+
+                                        val rankScore = (-(okN * 1000.0) + (if (medPing > 0) medPing.toDouble() else 9999.0) - avgDl.toDouble()).toFloat()
+                                        collected.add(
+                                            ScanResultRow(
+                                                scanType = "vector",
+                                                itemId = vec.vectorId,
+                                                rank = lIdx + 1,
+                                                targetIndex = origIdx,
+                                                boundVector = vec.vectorId,
+                                                title = "${vec.vectorId} • $okN/$totalRounds",
+                                                category = vec.family,
+                                                endpoint = shownEndpoint,
+                                                tcpMs = tcpRtt,
+                                                tunnelMs = medPing,
+                                                status = if (okN > 0) "VERIFIED" else "DEAD",
+                                                score = rankScore,
+                                                detail = "DL=${formatByteRate(avgDl)} | UL=${formatByteRate(avgUl)} | $errSummary",
+                                                countryCode = cSpec.code,
+                                                flagEmoji = cSpec.flagEmoji,
+                                                uploadKbps = avgUl,
+                                                downloadKbps = avgDl.toDouble()
+                                            )
+                                        )
+                                    }
+                                    _scanRows.value = collected.sortedBy { it.score }.mapIndexed { i, r -> r.copy(rank = i + 1) }
+                                    continue
+                                }
+                            }
+
                             val waves = plan.chunked(6)
                             var detectedCountryOnNode = prof.countryCode
 
@@ -2871,7 +3039,11 @@ class AlanAutoPilotEngine private constructor(context: Context) : AlanEngineCont
                                                     timeoutMs = 2600L,
                                                     fetchGeo = (detectedCountryOnNode == "UN" || detectedCountryOnNode.isBlank())
                                                 )
-                                                if (!geoRes.ok) return@async null
+                                                if (!geoRes.ok) { // ALAN_V290_P3:log_wave_fail_reason
+                                                    val wireErr = bridges[lIdx].lastWireError.ifBlank { geoRes.detail }
+                                                    appendLog("[DPI-Lab] ${vec.vectorId} رد شد | خطا: $wireErr")
+                                                    return@async null
+                                                }
 
                                                 // Step 2: 160KB Sustained Download Check (defeats Karaj/provincial PMTU & 16KB stall false-positives!)
                                                 val dlRes = TunnelStreamVerifier.measureSustainedDownloadKbps(lane.httpPort, 5600L)
@@ -2880,9 +3052,13 @@ class AlanAutoPilotEngine private constructor(context: Context) : AlanEngineCont
                                                     return@async null
                                                 }
 
-                                                // Step 3: Real 192KB Upload Bandwidth Test
+                                                // Step 3: Real 192KB Upload Bandwidth Test (ALAN_V290_P1:reject_dpi_ul_fail)
                                                 val ulRes = TunnelStreamVerifier.measureAccurateUploadKbps(lane.httpPort, 5600L)
-                                                val ulKbps = if (ulRes.ok) ulRes.kbps else 0f
+                                                if (!ulRes.ok) {
+                                                    appendLog("[DPI-Lab] ${vec.vectorId} رد شد (آپلود ناموفق) | Ping=${geoRes.latencyMs}ms | ${dlRes.reason} | ${ulRes.reason}")
+                                                    return@async null
+                                                }
+                                                val ulKbps = ulRes.kbps
                                                 appendLog("[DPI-Lab] ${vec.vectorId} تایید شد | Ping=${geoRes.latencyMs}ms | ${dlRes.reason} | ${ulRes.reason}")
                                                 Triple(vec, geoRes, ulKbps to dlRes.kbps)
                                             }
@@ -3287,8 +3463,13 @@ class AlanAutoPilotEngine private constructor(context: Context) : AlanEngineCont
                                 }
                                 var scoreMs = rtt
                                 if (cfg.verifyUploadStream) {
+                                    // ALAN_V290_P1:reject_verifier_ul_fail
                                     val ulCheck = TunnelStreamVerifier.measureAccurateUploadKbps(lane.httpPort, 4600L)
-                                    val ulKbps = if (ulCheck.ok) ulCheck.kbps else 0f
+                                    if (!ulCheck.ok) {
+                                        appendLog("[Verifier] ${vec.vectorId} رد شد: ${ulCheck.reason} (Ping=${rtt}ms)")
+                                        return@async null
+                                    }
+                                    val ulKbps = ulCheck.kbps
                                     scoreMs = (rtt - minOf(150.0, ulKbps * 0.30)).toLong().coerceAtLeast(1L)
                                     appendLog("[Verifier] ${vec.vectorId} تایید شد | Ping=${rtt}ms | ${dlCheck.reason} | ${ulCheck.reason} | Score=$scoreMs")
                                 }
@@ -3549,7 +3730,7 @@ class AlanAutoPilotEngine private constructor(context: Context) : AlanEngineCont
 
         val cfg = _settings.value
         val candidateBatches = shortlist.chunked(6)
-        val roundVecIds = listOf("VEC-27", "VEC-28", "VEC-24", "VEC-25", "VEC-26", "VEC-21", "VEC-17")
+        val roundVecIds = listOf("VEC-30", "VEC-29", "VEC-27", "VEC-28", "VEC-24", "VEC-25", "VEC-26", "VEC-21", "VEC-17") // ALAN_V290_P2:hunt_vecs
 
         for ((bIdx, batch) in candidateBatches.withIndex()) {
             if (!isGenValid(gen)) return
@@ -5599,6 +5780,9 @@ class AlanAutoPilotEngine private constructor(context: Context) : AlanEngineCont
                 }
                 return
             }
+            // ALAN_V290_P1:flush_warm_post_tun
+            // Flush any pre-TUN warm sockets created before VpnService.establish() so every socket is properly protected
+            bridge.flushWarmPoolAfterTunUp()
         } else {
             try { AlanVpnService.stopTunService(appContext) } catch (_: Throwable) {}
             appendLog("[ProxyMode] پروکسی محلی بدون VpnService فعال شد -> SOCKS5 127.0.0.1:${session.socksPort} | HTTP 127.0.0.1:${session.httpPort}")
@@ -6060,13 +6244,12 @@ class AlanAutoPilotEngine private constructor(context: Context) : AlanEngineCont
         scope.launch {
             var notifTickMod = 0
             while (isActive) {
-                val isConn = _engineState.value == EngineState.CONNECTED
-                val inFg = appInForeground.get()
-                val sleepMs = when {
-                    !isConn -> 6000L
-                    inFg -> 1500L
-                    else -> 8000L
+                // ALAN_V290_P1:zero_cpu_idle_ticker
+                if (_engineState.value != EngineState.CONNECTED) {
+                    _engineState.first { it == EngineState.CONNECTED }
                 }
+                val inFg = appInForeground.get()
+                val sleepMs = if (inFg) 1500L else 12000L
                 delay(sleepMs)
                 if (_engineState.value != EngineState.CONNECTED) continue
                 val bridge = liveBridge ?: continue
@@ -6127,6 +6310,12 @@ class AlanAutoPilotEngine private constructor(context: Context) : AlanEngineCont
         scope.launch {
             var lastCheckedRx = 0L
             while (isActive) {
+                // ALAN_V290_P1:zero_cpu_idle_watchdog
+                if (_engineState.value != EngineState.CONNECTED) {
+                    watchdogFailureStreak = 0
+                    lastCheckedRx = 0L
+                    _engineState.first { it == EngineState.CONNECTED }
+                }
                 // Adaptive interval: 60s when stable, 10s when shaky/recovering
                 val waitMs = if (watchdogFailureStreak > 0) 10_000L else 60_000L
                 delay(waitMs)
@@ -6830,7 +7019,7 @@ class AlanAutoPilotEngine private constructor(context: Context) : AlanEngineCont
                         fragmentPackets = j.optString("fragmentPackets", "tlshello"),
                         fragmentLength = j.optString("fragmentLength", "5-16"),
                         fragmentInterval = j.optString("fragmentInterval", "2-3"),
-                        fingerprint = j.optString("fingerprint", "chrome"),
+                        fingerprint = UriConfigCodec.sanitizeFingerprint(j.optString("fingerprint", "chrome")), // ALAN_V290_P1:sanitize_load_fp
                         alpnOverride = j.optString("alpnOverride", "auto"),
                         wsEarlyData = j.optInt("wsEarlyData", 2048),
                         muxEnabled = j.optBoolean("muxEnabled", false),
@@ -6839,7 +7028,7 @@ class AlanAutoPilotEngine private constructor(context: Context) : AlanEngineCont
                         forwardStrideBytes = j.optInt("forwardStrideBytes", 400),
                         strideJitterBytes = j.optInt("strideJitterBytes", 32),
                         tunMtu = j.optInt("tunMtu", 1280),
-                        tunDns = j.optString("tunDns", "1.1.1.1"),
+                        tunDns = j.optString("tunDns", "8.8.8.8").let { if (it == "1.1.1.1" || it == "1.0.0.1") "8.8.8.8" else it }, // ALAN_V290_P1:heal_tundns
                         socksPort = j.optInt("socksPort", 10808),
                         httpPort = j.optInt("httpPort", 10809),
                         darkTheme = j.optBoolean("darkTheme", true),
@@ -6868,9 +7057,10 @@ class AlanAutoPilotEngine private constructor(context: Context) : AlanEngineCont
                         blockAds = j.optBoolean("blockAds", true),
                         blockQuic = j.optBoolean("blockQuic", true),
                         enableSniffing = j.optBoolean("enableSniffing", true),
-                        remoteDns = j.optString("remoteDns", "1.1.1.1"),
+                        // ALAN_V290_P1:heal_remote_dns
+                        remoteDns = j.optString("remoteDns", "8.8.8.8").let { if (it == "1.1.1.1" || it == "1.0.0.1") "8.8.8.8" else it },
                         domesticDns = j.optString("domesticDns", "178.22.122.100"),
-                        fallbackDns = j.optString("fallbackDns", "8.8.8.8"),
+                        fallbackDns = j.optString("fallbackDns", "94.140.14.14").let { if (it == "1.1.1.1" || it == "1.0.0.1") "94.140.14.14" else it },
                         dnsQueryStrategy = j.optString("dnsQueryStrategy", "UseIPv4"),
                         disableDnsCache = j.optBoolean("disableDnsCache", false),
                         customDirectDomains = j.optString("customDirectDomains", ""),

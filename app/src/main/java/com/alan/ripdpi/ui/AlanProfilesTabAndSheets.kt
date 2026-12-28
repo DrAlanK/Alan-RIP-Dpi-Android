@@ -1659,7 +1659,7 @@ fun ConfigEditorSheet(
                             AlanCustomSelectBox(
                                 label = "Fingerprint",
                                 selectedValue = fingerprint,
-                                options = listOf("custom_poly", "chrome", "firefox", "safari", "ios", "edge", "randomized")
+                                options = listOf("chrome", "firefox", "safari", "ios", "android", "edge", "360", "qq", "random", "randomized") // ALAN_PATCH_KIT_V281:profile_fp_options
                                     .map { SelectOptionItem(it, it) },
                                 onSelect = { fingerprint = it },
                                 modifier = Modifier.weight(1f)

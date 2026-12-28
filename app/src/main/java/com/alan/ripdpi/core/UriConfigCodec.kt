@@ -65,6 +65,17 @@ data class MultiLaneXraySession(
 )
 
 object UriConfigCodec {
+    // ALAN_PATCH_KIT_V281:sanitize_fp_helper
+    private val VALID_XRAY_UTLS_FINGERPRINTS = setOf(
+        "chrome", "firefox", "safari", "ios", "android", "edge", "360", "qq", "random", "randomized"
+    )
+
+    fun sanitizeFingerprint(raw: String?, fallback: String = "chrome"): String {
+        val candidate = raw?.trim()?.lowercase().orEmpty()
+        if (candidate in VALID_XRAY_UTLS_FINGERPRINTS) return candidate
+        val fb = fallback.trim().lowercase()
+        return if (fb in VALID_XRAY_UTLS_FINGERPRINTS) fb else "chrome"
+    }
 
 
     private val BUILTIN_AD_DOMAINS = listOf(
@@ -118,14 +129,35 @@ object UriConfigCodec {
         return domains.toList() to ips.toList()
     }
 
+    // ALAN_V290_P1:tcp_worker_safe_dns
+    private fun normalizeRemoteDnsForTcpTunnel(raw: String, fallbackAddr: String): String {
+        val clean = raw.trim()
+        if (clean.isEmpty()) return fallbackAddr
+        val low = clean.lowercase(Locale.US)
+        // Cloudflare Workers cannot connect() to Cloudflare's own 1.1.1.1 / 1.0.0.1 / cloudflare-dns.com
+        if (low == "1.1.1.1" || low == "1.0.0.1" || low.contains("1.1.1.1") || low.contains("1.0.0.1") || low.contains("cloudflare")) {
+            return fallbackAddr
+        }
+        if (low.startsWith("https://") || low.startsWith("tcp://") || low.startsWith("tls://") || low.startsWith("quic://")) {
+            return clean
+        }
+        // Wrap bare IPv4/IPv6 resolvers in tcp:// so TCP-only Cloudflare Workers resolve DNS reliably without UDP
+        val isBareIpv4 = clean.count { it == '.' } == 3 && clean.all { it.isDigit() || it == '.' }
+        if (isBareIpv4) return "tcp://$clean:53"
+        return clean
+    }
+
     private fun buildXrayDnsObject(settings: EngineSettings, directDomains: List<String>): JSONObject {
-        val remotePrimary = settings.remoteDns.trim().ifBlank { "1.1.1.1" }
-        val fallback = settings.fallbackDns.trim().ifBlank { "8.8.8.8" }
+        val remotePrimary = normalizeRemoteDnsForTcpTunnel(settings.remoteDns, "tcp://8.8.8.8:53")
+        val fallback = normalizeRemoteDnsForTcpTunnel(settings.fallbackDns, "tcp://94.140.14.14:53")
         val domestic = settings.domesticDns.trim().ifBlank { "178.22.122.100" }
         val servers = JSONArray()
         servers.put(remotePrimary)
         if (!fallback.equals(remotePrimary, ignoreCase = true)) {
             servers.put(fallback)
+        }
+        if (!"tcp://94.140.14.14:53".equals(remotePrimary, true) && !"tcp://94.140.14.14:53".equals(fallback, true)) {
+            servers.put("tcp://94.140.14.14:53")
         }
         if (settings.routingMode.equals("bypass_ir", ignoreCase = true) || directDomains.isNotEmpty()) {
             val domDomains = JSONArray()
@@ -139,20 +171,38 @@ object UriConfigCodec {
                         put("address", domestic)
                         put("port", 53)
                         put("domains", domDomains)
+                        put("skipFallback", true)
                     }
                 )
             }
         }
+        val staticHosts = JSONObject().apply {
+            put("dns.google", JSONArray().put("8.8.8.8").put("8.8.4.4"))
+            put("dns.adguard-dns.com", JSONArray().put("94.140.14.14").put("94.140.15.15"))
+            put("dns.quad9.net", JSONArray().put("9.9.9.9").put("149.112.112.112"))
+        }
         return JSONObject().apply {
+            put("hosts", staticHosts)
             put("servers", servers)
             put("queryStrategy", settings.dnsQueryStrategy.ifBlank { "UseIPv4" })
             put("disableCache", settings.disableDnsCache)
             put("disableFallback", false)
+            put("disableFallbackIfMatch", true)
         }
     }
 
     private fun buildXrayRoutingObject(settings: EngineSettings): JSONObject {
         val rules = JSONArray()
+
+        // ALAN_V290_P1:hijack_port53_dns_out
+        rules.put(
+            JSONObject().apply {
+                put("type", "field")
+                put("inboundTag", JSONArray().put("socks-in").put("http-in"))
+                put("port", "53")
+                put("outboundTag", "dns-out")
+            }
+        )
 
         val privateCidrs = JSONArray()
             .put("127.0.0.0/8")
@@ -945,12 +995,13 @@ object UriConfigCodec {
                         put("udp", true)
                     }
                 )
+                // ALAN_V290_P1:sniffing_dest_override_real_domain
                 put(
                     "sniffing",
                     JSONObject().apply {
                         put("enabled", settings.enableSniffing)
                         put("destOverride", JSONArray().put("http").put("tls").put("quic"))
-                        put("routeOnly", true)
+                        put("routeOnly", false)
                     }
                 )
             }
@@ -962,6 +1013,14 @@ object UriConfigCodec {
                 put("listen", "127.0.0.1")
                 put("protocol", "http")
                 put("settings", JSONObject().put("allowTransparent", false))
+                put(
+                    "sniffing",
+                    JSONObject().apply {
+                        put("enabled", settings.enableSniffing)
+                        put("destOverride", JSONArray().put("http").put("tls").put("quic"))
+                        put("routeOnly", false)
+                    }
+                )
             }
         )
         root.put("inbounds", inbounds)
@@ -997,6 +1056,13 @@ object UriConfigCodec {
             )
         }
 
+        // ALAN_V290_P1:dns_out_outbound
+        outbounds.put(
+            JSONObject().apply {
+                put("tag", "dns-out")
+                put("protocol", "dns")
+            }
+        )
         outbounds.put(
             JSONObject().apply {
                 put("tag", "direct")
@@ -1238,7 +1304,7 @@ object UriConfigCodec {
         when (spec.security.lowercase()) {
             "tls" -> {
                 stream.put("security", "tls")
-                val effectiveFp = spec.fingerprint.ifBlank { settings.fingerprint.ifBlank { "chrome" } }
+                val effectiveFp = sanitizeFingerprint(spec.fingerprint.ifBlank { settings.fingerprint }) // ALAN_PATCH_KIT_V281:sanitize_tls_fp
                 val effectiveAlpn = if (
                     settings.alpnOverride.isNotBlank() &&
                     !settings.alpnOverride.equals("auto", ignoreCase = true)
@@ -1273,7 +1339,7 @@ object UriConfigCodec {
             }
             "reality" -> {
                 stream.put("security", "reality")
-                val effectiveFp = spec.fingerprint.ifBlank { settings.fingerprint.ifBlank { "chrome" } }
+                val effectiveFp = sanitizeFingerprint(spec.fingerprint.ifBlank { settings.fingerprint }) // ALAN_PATCH_KIT_V281:sanitize_reality_fp
                 stream.put(
                     "realitySettings",
                     JSONObject().apply {
@@ -1417,8 +1483,8 @@ object UriConfigCodec {
             return listOf(directVec)
         }
         if (uriLow.contains("security=reality") || uriLow.contains("pbk=")) {
-            val realityPriorityIds = listOf(
-                "VEC-26", "VEC-27", "VEC-24", "VEC-11", "VEC-17", "VEC-23",
+            val realityPriorityIds = listOf( // ALAN_V290_P2:reality_prio
+                "VEC-30", "VEC-29", "VEC-26", "VEC-27", "VEC-24", "VEC-11", "VEC-17", "VEC-23",
                 "VEC-13", "VEC-20", "VEC-19", "VEC-21", "VEC-22", "VEC-25",
                 "VEC-28", "VEC-01", "VEC-02", "VEC-09", "VEC-14", "VEC-18",
                 "VEC-06", "VEC-07", "VEC-04", "VEC-05", "VEC-00"
@@ -1441,7 +1507,9 @@ object UriConfigCodec {
         }
 
         // Wave 1 mixes 3 Zero-OOB framing/fragment vectors (VEC-17, VEC-11, VEC-23) + 3 OOB vectors (VEC-21, VEC-01, VEC-18)!
-        val wavePriorityIds = listOf(
+        val wavePriorityIds = listOf( // ALAN_V290_P2:wave_prio
+            "VEC-30", // 2B Handshake-Header Tear (7B Rec1 + Dynamic SNI/KeyShare, No OOB)
+            "VEC-29", // 5B TLS Header-Straddle + Dynamic 4-Record SNI Split (No OOB)
             "VEC-27", // Regional PMTU Guard (1180B) - Zero-OOB RFC 4-Record
             "VEC-28", // Anti-16KB Flow-Stall - Multi-Flight Asymmetric 0x17
             "VEC-24", // Record-Boundary CWND Pacer - Zero-OOB

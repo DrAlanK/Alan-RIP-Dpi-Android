@@ -358,7 +358,91 @@ fun AlanFloatingThemeOverlay(
                                     }
                                 }
                             }
+                            // ALAN_PATCH_KIT_V281:hue_spectrum_slider
                             Spacer(Modifier.height(9.dp))
+                            val currentHue = remember(settings.customAccentHex) {
+                                val raw = settings.customAccentHex.trim()
+                                val argb = try {
+                                    if (raw.isEmpty()) null
+                                    else android.graphics.Color.parseColor(if (raw.startsWith("#")) raw else "#$raw")
+                                } catch (_: Throwable) { null }
+                                if (argb == null) {
+                                    44f
+                                } else {
+                                    val hsv = FloatArray(3)
+                                    android.graphics.Color.colorToHSV(argb, hsv)
+                                    hsv[0]
+                                }
+                            }
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 2.dp)
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Text(
+                                        text = "طیف رنگ سفارشی تم (Hue)",
+                                        color = p.textSecondary,
+                                        fontFamily = VazirmatnFontFamily,
+                                        fontWeight = FontWeight.Bold,
+                                        fontSize = 10.sp
+                                    )
+                                    Text(
+                                        text = if (settings.customAccentHex.equals("auto", ignoreCase = true)) {
+                                            "خودکار"
+                                        } else {
+                                            "${currentHue.roundToInt()}° • ${settings.customAccentHex.uppercase()}"
+                                        },
+                                        color = p.accentGold,
+                                        fontFamily = VazirmatnFontFamily,
+                                        fontWeight = FontWeight.ExtraBold,
+                                        fontSize = 9.5.sp
+                                    )
+                                }
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(top = 4.dp)
+                                        .height(6.dp)
+                                        .clip(RoundedCornerShape(3.dp))
+                                        .background(
+                                            Brush.horizontalGradient(
+                                                listOf(
+                                                    Color(0xFFFF3B30),
+                                                    Color(0xFFFFCC00),
+                                                    Color(0xFF34C759),
+                                                    Color(0xFF00C7BE),
+                                                    Color(0xFF007AFF),
+                                                    Color(0xFFAF52DE),
+                                                    Color(0xFFFF2D55),
+                                                    Color(0xFFFF3B30)
+                                                )
+                                            )
+                                        )
+                                )
+                                Slider(
+                                    value = currentHue,
+                                    onValueChange = { hue ->
+                                        val argb = android.graphics.Color.HSVToColor(floatArrayOf(hue.coerceIn(0f, 360f), 0.78f, 0.96f))
+                                        val hex = String.format("#%06X", argb and 0xFFFFFF)
+                                        onPatchSettings(mapOf("customAccentHex" to hex))
+                                    },
+                                    valueRange = 0f..360f,
+                                    colors = SliderDefaults.colors(
+                                        thumbColor = p.accentGold,
+                                        activeTrackColor = Color.Transparent,
+                                        inactiveTrackColor = Color.Transparent
+                                    ),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(26.dp)
+                                )
+                            }
+                            Spacer(Modifier.height(6.dp))
                             Row(
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.SpaceBetween,

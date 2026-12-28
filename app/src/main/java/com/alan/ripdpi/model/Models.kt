@@ -3,7 +3,7 @@ package com.alan.ripdpi.model
 import java.util.Locale
 
 const val APP_NAME = "Alan-RIP-Dpi"
-const val APP_VERSION = "2.8.1"
+const val APP_VERSION = "2.9.0"
 
 enum class EngineState {
     CONNECTED,
@@ -66,8 +66,8 @@ data class BypassVector(
 
 object VectorCatalog {
 
-    val AUTOPILOT_PRIORITY_IDS: List<String> = listOf(
-        "VEC-27", "VEC-28", "VEC-24", "VEC-25", "VEC-26",
+    val AUTOPILOT_PRIORITY_IDS: List<String> = listOf( // ALAN_V290_P2:priority_ids
+        "VEC-30", "VEC-29", "VEC-27", "VEC-28", "VEC-24", "VEC-25", "VEC-26",
         "VEC-19", "VEC-20", "VEC-21", "VEC-22", "VEC-01",
         "VEC-18", "VEC-17", "VEC-23", "VEC-04", "VEC-02",
         "VEC-03", "VEC-05", "VEC-06", "VEC-07", "VEC-08",
@@ -75,8 +75,8 @@ object VectorCatalog {
         "VEC-13", "VEC-14", "VEC-12", "VEC-00"
     )
 
-    val FAST_LAB_VECTOR_IDS: List<String> = listOf(
-        "VEC-27", "VEC-28", "VEC-24", "VEC-25", "VEC-26",
+    val FAST_LAB_VECTOR_IDS: List<String> = listOf( // ALAN_V290_P2:fast_lab_ids
+        "VEC-30", "VEC-29", "VEC-27", "VEC-28", "VEC-24", "VEC-25", "VEC-26",
         "VEC-21", "VEC-22", "VEC-23", "VEC-01", "VEC-18",
         "VEC-17", "VEC-19", "VEC-20", "VEC-04", "VEC-00"
     )
@@ -402,6 +402,29 @@ object VectorCatalog {
             fragFlights = 3,
             uplinkMssClamp = 1240,
             hybridMode = "fastpath_nic_offload_bypass",
+            coalesceFlight2 = false
+        ),
+        // ALAN_V290_P2:novel_vectors_v30_v29
+        BypassVector(
+            vectorId = "VEC-30",
+            codeName = "2B Handshake-Tear (RFC-8446)",
+            family = "COALESCE",
+            summary = "7-byte Record 1 (2B ClientHello header tear) + dynamic SNI/KeyShare multi-record split + full kernel auto-tune",
+            preamble = "none",
+            outerVersion = 0x0301,
+            urgentMode = "none",
+            hybridMode = "hs_header_tear_v1",
+            coalesceFlight2 = false
+        ),
+        BypassVector(
+            vectorId = "VEC-29",
+            codeName = "5B Header-Straddle SNI Split",
+            family = "COALESCE",
+            summary = "4-record dynamic SNI split + cross-layer 5-byte TLS record header TCP straddling + full kernel auto-tune",
+            preamble = "none",
+            outerVersion = 0x0301,
+            urgentMode = "none",
+            hybridMode = "header_straddle_v1",
             coalesceFlight2 = false
         ),
         BypassVector(

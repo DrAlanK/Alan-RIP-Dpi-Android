@@ -25,6 +25,7 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.ArrayBlockingQueue // ALAN_V290_P1:bounded_pool_import
 import java.util.concurrent.SynchronousQueue
 import java.util.concurrent.ThreadFactory
 import java.util.concurrent.ThreadPoolExecutor
@@ -213,22 +214,38 @@ class FullDuplexMutatorBridge(
     private val deadPathCooldowns = ConcurrentHashMap<String, Long>()
     private val liveSockets = ConcurrentHashMap<Socket, Long>()
 
+    // ALAN_V290_P3:wire_error_tracker
+    private val lastWireErrorRef = AtomicReference("")
+    val lastWireError: String get() = lastWireErrorRef.get()
+    fun clearLastWireError() {
+        lastWireErrorRef.set("")
+    }
+
+    private fun classifyBridgeFailure(t: Throwable): String {
+        val msg = (t.message ?: "").lowercase()
+        return when {
+            t is SocketTimeoutException || msg.contains("timed out") || msg.contains("timeout") -> "TIMEOUT"
+            msg.contains("reset") || msg.contains("econnreset") || msg.contains("broken pipe") -> "RST"
+            t is java.io.EOFException -> "EOF_RST"
+            else -> t.javaClass.simpleName
+        }
+    }
+
     val txBytesTotal: AtomicLong = AtomicLong(0L)
     val rxBytesTotal: AtomicLong = AtomicLong(0L)
 
+    // ALAN_V290_P1:bounded_io_pool
     private val ioPool = ThreadPoolExecutor(
-        1,
-        144,
+        2,
+        64,
         15L,
         TimeUnit.SECONDS,
-        SynchronousQueue(),
+        ArrayBlockingQueue(64),
         ThreadFactory { r -> Thread(r, "AlanBridgeIO").apply { isDaemon = true } }
     ).apply {
         allowCoreThreadTimeOut(true)
-        setRejectedExecutionHandler { r, _ ->
-            if (running.get()) {
-                Thread(r, "AlanBridgeOverflow").apply { isDaemon = true }.start()
-            }
+        setRejectedExecutionHandler { _, _ ->
+            // Drop excess burst cleanly instead of spawning unbounded overflow threads/FDs
         }
     }
 
@@ -281,9 +298,11 @@ class FullDuplexMutatorBridge(
         val prev = emaRttMs.get()
         emaRttMs.set((prev * 3 + clean) / 4)
         deadPathCooldowns.remove(pathKey)
+        lastWireErrorRef.set("") // ALAN_V290_P3:clear_err_on_ok
     }
 
     private fun markPathDead(pathKey: String, reason: String) {
+        lastWireErrorRef.set(reason) // ALAN_V290_P3:record_wire_err
         deadPathCooldowns[pathKey] = SystemClock.elapsedRealtime() + DEAD_PATH_COOLDOWN_MS
         needsRace.set(true)
         if (verboseSessionLogs) {
@@ -565,6 +584,15 @@ class FullDuplexMutatorBridge(
         updateRoute(remoteHost, remotePort, cur.vector, cur.customStride, cur.jitterBytes, cur.rawPassthrough, flushExisting, cur.methodLocked)
     }
 
+    // ALAN_V290_P1:flush_warm_after_tun
+    fun flushWarmPoolAfterTunUp() {
+        drainWarmPool()
+        needsRace.set(true)
+        if (running.get() && !socks5DynamicMode && screenInteractive.get() && computeEffectiveWarmTarget() > 0) {
+            scheduleWarmPoolReplenish()
+        }
+    }
+
     fun dropActiveConnections() {
         drainWarmPool()
         val snapshot = liveSockets.keys.toList()
@@ -594,7 +622,7 @@ class FullDuplexMutatorBridge(
         boundPort = srv.localPort
         serverSocket = srv
         needsRace.set(true)
-        onLog?.invoke("[Bridge] Active 127.0.0.1:$boundPort (WarmPool=${warmPoolModeRef.get()}(cap=${computeEffectiveWarmTarget()}), Racing=ON, RX=512KB, MSS=$TCP_MAXSEG_VALUE)")
+        onLog?.invoke("[Bridge] Active 127.0.0.1:$boundPort (WarmPool=${warmPoolModeRef.get()}(cap=${computeEffectiveWarmTarget()}), Racing=ON, KernelAutoTune=ON)") // ALAN_V290_P1:autotune_log
         ioPool.execute { acceptLoop(srv) }
         if (!socks5DynamicMode && routeRef.get().remoteHost.isNotBlank()) {
             scheduleWarmPoolReplenish()
@@ -721,12 +749,9 @@ class FullDuplexMutatorBridge(
             }
             try { protectSocket?.invoke(sock) } catch (_: Throwable) {}
             AlanVpnService.protectRawSocket(sock)
-            sock.tcpNoDelay = true
+            sock.tcpNoDelay = true // ALAN_V290_P1:unlock_kernel_autotune_remote
             sock.keepAlive = true
-            try {
-                sock.receiveBufferSize = RX_SOCK_BUF
-                sock.sendBufferSize = TX_ASYMMETRIC_BUF
-            } catch (_: Throwable) {}
+            // Keep SO_RCVBUF/SO_SNDBUF untouched so Linux/Android TCP Dynamic Right-Sizing stays active
 
             val t0 = System.nanoTime()
             sock.connect(InetSocketAddress(addr, port), connectTimeoutMs)
@@ -739,14 +764,19 @@ class FullDuplexMutatorBridge(
         }
     }
 
-    private fun attachNativeOptions(sock: Socket, rawPassthrough: Boolean): ParcelFileDescriptor? {
-        if (rawPassthrough) return null
+    // ALAN_V290_P1:lazy_native_fd_no_buf_lock
+    private fun vectorRequiresNativeFd(vec: BypassVector): Boolean {
+        if (vec.family == "DIRECT") return false
+        if (vec.urgentMode != "none" || vec.secondUrgentDelta > 0 || vec.uplinkOobShield) return true
+        return vec.hybridMode in setOf("phantom_seam_oob", "sni_microcell_pincer", "fastpath_nic_offload_bypass")
+    }
+
+    private fun attachNativeOptions(sock: Socket, rawPassthrough: Boolean, vec: BypassVector = routeRef.get().vector): ParcelFileDescriptor? {
+        if (rawPassthrough || !vectorRequiresNativeFd(vec)) return null
         val pfd = try { ParcelFileDescriptor.fromSocket(sock) } catch (_: Throwable) { null }
         if (pfd != null) {
-            try {
-                Os.setsockoptInt(pfd.fileDescriptor, OsConstants.IPPROTO_TCP, TCP_MAXSEG_OPT, TCP_MAXSEG_VALUE)
-            } catch (_: Throwable) {}
-            AlanNativeSocket.tuneTcpSocket(pfd.fd, TX_ASYMMETRIC_BUF)
+            // Pass 0 for sendBufSize so SO_SNDBUF is NOT locked (preserves Linux TCP Auto-Tuning)
+            AlanNativeSocket.tuneTcpSocket(pfd.fd, 0)
         }
         return pfd
     }
@@ -787,11 +817,12 @@ class FullDuplexMutatorBridge(
 
         // Path 3: Distinct Bypass Vector ONLY when method is NOT locked by user!
         if (!cfg.methodLocked && !cfg.rawPassthrough && result.size < 3) {
-            val altVecId = when (cfg.vector.vectorId) {
-                "VEC-27" -> "VEC-28"
-                "VEC-28" -> "VEC-24"
-                "VEC-24" -> "VEC-27"
-                else -> "VEC-27"
+            val altVecId = when (cfg.vector.vectorId) { // ALAN_V290_P2:alt_vec_race
+                "VEC-30" -> "VEC-29"
+                "VEC-29" -> "VEC-27"
+                "VEC-27" -> "VEC-30"
+                "VEC-28" -> "VEC-30"
+                else -> "VEC-30"
             }
             val altVec = VectorCatalog.findVector(altVecId)
             val thirdAddr = orderedAddrs.getOrNull(2) ?: secondAddr ?: primaryAddr
@@ -836,7 +867,7 @@ class FullDuplexMutatorBridge(
                     raceSockets.add(opened)
                     if (!running.get() || winnerRef.get() != null) return@execute
 
-                    pfd = attachNativeOptions(opened, cfg.rawPassthrough)
+                    pfd = attachNativeOptions(opened, cfg.rawPassthrough, cand.vector) // ALAN_V290_P1:race_vec_fd
                     val remoteOut = opened.getOutputStream()
                     val (sent, trace) = TlsByteMutator.transmitClientHello(
                         sock = opened,
@@ -855,6 +886,14 @@ class FullDuplexMutatorBridge(
                     val rLen = opened.getInputStream().read(replyBuf)
                     if (rLen <= 0) {
                         markPathDead(cand.pathKey, "EOF_HANDSHAKE")
+                        return@execute
+                    }
+                    // ALAN_V290_P2:reject_tls_alert_on_race
+                    if ((replyBuf[0].toInt() and 0xFF) == 0x15) {
+                        val alertLevel = if (rLen >= 6) (replyBuf[5].toInt() and 0xFF) else -1
+                        val alertDesc = if (rLen >= 7) (replyBuf[6].toInt() and 0xFF) else -1
+                        onLog?.invoke("[TLS-Alert] ${cand.vector.vectorId} rejected by server (level=$alertLevel, desc=$alertDesc) @ ${cand.address.hostAddress}")
+                        markPathDead(cand.pathKey, "TLS_ALERT_$alertDesc")
                         return@execute
                     }
                     opened.soTimeout = 0
@@ -882,8 +921,8 @@ class FullDuplexMutatorBridge(
                         }
                         doneLatch.countDown()
                     }
-                } catch (t: Throwable) {
-                    markPathDead(cand.pathKey, t.javaClass.simpleName)
+                } catch (t: Throwable) { // ALAN_V290_P3:classify_race_tls_err
+                    markPathDead(cand.pathKey, classifyBridgeFailure(t))
                 } finally {
                     if (!won) {
                         try { pfd?.close() } catch (_: Throwable) {}
@@ -899,6 +938,16 @@ class FullDuplexMutatorBridge(
         try {
             doneLatch.await((connectTimeout + firstByteTimeout + 400).toLong(), TimeUnit.MILLISECONDS)
         } catch (_: InterruptedException) {
+        }
+        // ALAN_V290_P1:eager_close_race_losers
+        val wonSock = winnerRef.get()?.socket
+        synchronized(raceSockets) {
+            for (s in raceSockets) {
+                if (s !== wonSock) {
+                    try { s.close() } catch (_: Throwable) {}
+                }
+            }
+            raceSockets.clear()
         }
         return winnerRef.get()
     }
@@ -927,8 +976,8 @@ class FullDuplexMutatorBridge(
                         needsRace.set(false)
                         doneLatch.countDown()
                     }
-                } catch (t: Throwable) {
-                    markPathDead(cand.pathKey, t.javaClass.simpleName)
+                } catch (t: Throwable) { // ALAN_V290_P3:classify_race_tcp_err
+                    markPathDead(cand.pathKey, classifyBridgeFailure(t))
                 } finally {
                     if (!won) {
                         try { sock?.close() } catch (_: Throwable) {}
@@ -1074,6 +1123,14 @@ class FullDuplexMutatorBridge(
     ): Boolean {
         if (dataLen <= 0) return fastpathUnlocked
 
+        // ALAN_V290_P2:clean_passthrough_v30_v29
+        // VEC-30 & VEC-29: zero chunking, zero sleep, full Linux/Android TCP Auto-Tuning on Flight 2+
+        if (vec.hybridMode == "hs_header_tear_v1" || vec.hybridMode == "header_straddle_v1") {
+            remoteOut.write(dataArr, 0, dataLen)
+            txBytesTotal.addAndGet(dataLen.toLong())
+            return true
+        }
+
         if ((vec.hybridMode == "regional_pmtu_1180" || vec.hybridMode == "anti_16kb_flow_stall") && sessionTxBytes <= 65536L) {
             val maxCap = if (vec.hybridMode == "regional_pmtu_1180") 1140 else 880
             if (dataLen > maxCap) {
@@ -1098,8 +1155,7 @@ class FullDuplexMutatorBridge(
 
         if (vec.hybridMode == "fastpath_nic_offload_bypass") {
             var unlocked = fastpathUnlocked
-            if (!unlocked && (sessionTxBytes >= 16384L || flightNum >= 4)) {
-                try { remoteSock.sendBufferSize = TX_BULK_FASTPATH_BUF } catch (_: Throwable) {}
+            if (!unlocked && (sessionTxBytes >= 16384L || flightNum >= 4)) { // ALAN_V290_P1:no_manual_fastpath_buf
                 unlocked = true
             }
             if (unlocked) {
@@ -1177,12 +1233,8 @@ class FullDuplexMutatorBridge(
         var remotePfd: ParcelFileDescriptor? = null
 
         try {
-            clientSock.tcpNoDelay = true
+            clientSock.tcpNoDelay = true // ALAN_V290_P1:unlock_kernel_autotune_client
             clientSock.keepAlive = true
-            try {
-                clientSock.receiveBufferSize = RX_SOCK_BUF
-                clientSock.sendBufferSize = RX_SOCK_BUF
-            } catch (_: Throwable) {}
 
             val (rawEffectiveHost, effectivePort) = if (socks5DynamicMode) {
                 negotiateSocks5Target(clientSock) ?: return
@@ -1339,7 +1391,13 @@ class FullDuplexMutatorBridge(
                                 wSock.soTimeout = computeAdaptiveFirstByteTimeoutMs()
                                 val repBuf = ByteArray(16384)
                                 val rLen = wSock.getInputStream().read(repBuf)
-                                if (rLen > 0) {
+                                // ALAN_V290_P2:reject_tls_alert_on_warm
+                                val isTlsAlert = rLen > 0 && (repBuf[0].toInt() and 0xFF) == 0x15
+                                if (isTlsAlert) {
+                                    val desc = if (rLen >= 7) (repBuf[6].toInt() and 0xFF) else -1
+                                    onLog?.invoke("[TLS-Alert] WARM ${cfg.vector.vectorId} rejected (desc=$desc) -> falling back to race")
+                                }
+                                if (rLen > 0 && !isTlsAlert) {
                                     wSock.soTimeout = 0
                                     remoteSock = wSock
                                     remotePfd = wPfd

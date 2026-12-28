@@ -48,6 +48,23 @@ data class LaneGeoPingResult(
 )
 
 object TunnelStreamVerifier {
+    // ALAN_V290_P3:error_classifier
+    fun classifyNetworkError(t: Throwable): String {
+        val msg = (t.message ?: "").lowercase()
+        val cls = t.javaClass.simpleName
+        return when {
+            t is javax.net.ssl.SSLHandshakeException ||
+                t is javax.net.ssl.SSLException ||
+                msg.contains("alert") ||
+                msg.contains("decode_error") ||
+                msg.contains("protocol_version") ||
+                msg.contains("handshake") -> "TLS_ALERT($cls)"
+            t is java.net.SocketTimeoutException || msg.contains("timeout") || msg.contains("timed out") -> "TIMEOUT"
+            t is java.io.EOFException || msg.contains("reset") || msg.contains("econnreset") || msg.contains("broken pipe") -> "RST"
+            else -> cls
+        }
+    }
+
     private val sharedBaseClient: OkHttpClient by lazy {
         val disp = Dispatcher().apply {
             maxRequests = 128
@@ -545,8 +562,8 @@ object TunnelStreamVerifier {
                         }
                     }
                     if (firstRtt > 0) break
-                } catch (t: Throwable) {
-                    lastErr = t.javaClass.simpleName
+                } catch (t: Throwable) { // ALAN_V290_P3:probe_err_cls
+                    lastErr = classifyNetworkError(t)
                 }
             }
             if (firstRtt <= 0) {
@@ -691,11 +708,11 @@ object TunnelStreamVerifier {
                             kbps = kbps,
                             reason = "DL ${kbRead}KB @ ${String.format(java.util.Locale.US, "%.1f", kbps)}KB/s"
                         )
-                    } else if (total > 0) {
-                        lastErr = "Stalled at ${total / 1024}KB"
+                    } else if (total > 0) { // ALAN_V290_P3:dl_err_cls
+                        lastErr = "STALL_AT_${total / 1024}KB"
                     }
                 } catch (t: Throwable) {
-                    lastErr = "Download Stalled (${t.javaClass.simpleName})"
+                    lastErr = "DL_${classifyNetworkError(t)}"
                 }
             }
             return DownloadCheckResult(false, 0, 0f, lastErr)
@@ -740,8 +757,8 @@ object TunnelStreamVerifier {
                             lastErr = "Upload HTTP ${resp.code}"
                         }
                     }
-                } catch (t: Throwable) {
-                    lastErr = "Upload failed (${t.javaClass.simpleName})"
+                } catch (t: Throwable) { // ALAN_V290_P3:ul_err_cls
+                    lastErr = "UL_${classifyNetworkError(t)}"
                 }
             }
             return UploadCheckResult(false, 0, 0f, lastErr)

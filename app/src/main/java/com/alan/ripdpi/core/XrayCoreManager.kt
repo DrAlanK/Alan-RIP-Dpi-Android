@@ -35,9 +35,10 @@ class XrayCoreManager(
                 File(appContext.filesDir, ".xray_env_key").delete()
             } catch (_: Throwable) {
             }
-            try {
+            try { // ALAN_V290_P1:go_mem_tune
                 Os.setenv("GOMAXPROCS", "2", true)
-                Os.setenv("GOGC", "150", true)
+                Os.setenv("GOGC", "100", true)
+                Os.setenv("GOMEMLIMIT", "64MiB", true)
             } catch (_: Throwable) {}
             Seq.setContext(appContext)
             Libv2ray.initCoreEnv(appContext.filesDir.absolutePath, "")

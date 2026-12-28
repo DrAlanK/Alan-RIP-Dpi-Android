@@ -8,3 +8,6 @@ local.properties
 *.jks
 last_crash.log
 .kotlin/
+release_artifacts/
+.alan_*_backup_*
+apply_v290_part*.sh
