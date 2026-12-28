@@ -1974,7 +1974,7 @@ fun ScannerTabScreen(
                         fontSize = 11.5.sp
                     )
                     Text(
-                        text = if (selectedVectorIds.isEmpty()) "اولویت با ۵ متد جدید (VEC-27, 28, 24, 25, 26)" else selectedVectorIds.joinToString(", "),
+                        text = if (selectedVectorIds.isEmpty()) "تست کامل تمام متدها (بدون اولویت‌بندی)" else selectedVectorIds.joinToString(", "), // ALAN_V290_HOTFIX:no_prio_label
                         color = p.accentGold,
                         fontSize = 9.8.sp,
                         maxLines = 1,
@@ -2426,7 +2426,7 @@ fun ScannerTabScreen(
                         Column {
                             Text("انتخاب متدهای اسکن", color = p.textPrimary, fontWeight = FontWeight.ExtraBold, fontSize = 14.5.sp)
                             Text(
-                                text = if (selectedVectorIds.isEmpty()) "همه ${vectors.size} متد با اولویت ۵ متد جدید اسکن می‌شوند" else "${selectedVectorIds.size} متد انتخاب شده",
+                                text = if (selectedVectorIds.isEmpty()) "همه ${vectors.size} متد به ترتیب کامل اسکن می‌شوند" else "${selectedVectorIds.size} متد انتخاب شده", // ALAN_V290_HOTFIX:no_prio_sheet
                                 color = p.textMuted,
                                 fontSize = 10.5.sp
                             )

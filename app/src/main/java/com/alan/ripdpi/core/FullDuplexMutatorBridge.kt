@@ -234,18 +234,18 @@ class FullDuplexMutatorBridge(
     val txBytesTotal: AtomicLong = AtomicLong(0L)
     val rxBytesTotal: AtomicLong = AtomicLong(0L)
 
-    // ALAN_V290_P1:bounded_io_pool
+    // ALAN_V290_HOTFIX:synchronous_bounded_pool
     private val ioPool = ThreadPoolExecutor(
-        2,
+        4,
         64,
         15L,
         TimeUnit.SECONDS,
-        ArrayBlockingQueue(64),
+        SynchronousQueue(),
         ThreadFactory { r -> Thread(r, "AlanBridgeIO").apply { isDaemon = true } }
     ).apply {
         allowCoreThreadTimeOut(true)
         setRejectedExecutionHandler { _, _ ->
-            // Drop excess burst cleanly instead of spawning unbounded overflow threads/FDs
+            // Only drop if all 64 worker threads are genuinely saturated (no queue starvation!)
         }
     }
 
@@ -623,7 +623,7 @@ class FullDuplexMutatorBridge(
         serverSocket = srv
         needsRace.set(true)
         onLog?.invoke("[Bridge] Active 127.0.0.1:$boundPort (WarmPool=${warmPoolModeRef.get()}(cap=${computeEffectiveWarmTarget()}), Racing=ON, KernelAutoTune=ON)") // ALAN_V290_P1:autotune_log
-        ioPool.execute { acceptLoop(srv) }
+        Thread({ acceptLoop(srv) }, "AlanBridgeAccept-$boundPort").apply { isDaemon = true; start() } // ALAN_V290_HOTFIX:dedicated_accept
         if (!socks5DynamicMode && routeRef.get().remoteHost.isNotBlank()) {
             scheduleWarmPoolReplenish()
         }

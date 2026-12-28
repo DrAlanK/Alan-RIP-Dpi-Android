@@ -48,18 +48,17 @@ data class LaneGeoPingResult(
 )
 
 object TunnelStreamVerifier {
-    // ALAN_V290_P3:error_classifier
+    // ALAN_V290_HOTFIX:error_classifier_v2
     fun classifyNetworkError(t: Throwable): String {
         val msg = (t.message ?: "").lowercase()
         val cls = t.javaClass.simpleName
         return when {
+            t is java.net.SocketTimeoutException || msg.contains("timeout") || msg.contains("timed out") -> "TIMEOUT"
             t is javax.net.ssl.SSLHandshakeException ||
                 t is javax.net.ssl.SSLException ||
                 msg.contains("alert") ||
                 msg.contains("decode_error") ||
-                msg.contains("protocol_version") ||
-                msg.contains("handshake") -> "TLS_ALERT($cls)"
-            t is java.net.SocketTimeoutException || msg.contains("timeout") || msg.contains("timed out") -> "TIMEOUT"
+                msg.contains("protocol_version") -> "TLS_ALERT($cls)"
             t is java.io.EOFException || msg.contains("reset") || msg.contains("econnreset") || msg.contains("broken pipe") -> "RST"
             else -> cls
         }

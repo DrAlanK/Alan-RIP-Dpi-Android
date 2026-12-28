@@ -2800,18 +2800,17 @@ class AlanAutoPilotEngine private constructor(context: Context) : AlanEngineCont
                                 cleanIpEngine.fastTcpPingBlocking(activeEp, prof.port, 1200).coerceAtLeast(1)
                             }
 
-                            val basePlan: List<BypassVector> = if (targets.size == 1) {
-                                UriConfigCodec.buildBalancedRacePlan(prof.copy(cachedVectorId = "", preferredVectorId = "AUTO"), cfg)
-                            } else if (cleanIpEngine.isDomesticOrDirectTunnel(prof)) {
+                            // ALAN_V290_HOTFIX:all_methods_no_priority_bias
+                            val allNeutralVectors: List<BypassVector> = VectorCatalog.VECTOR_REGISTRY.sortedWith(
+                                compareBy<BypassVector> { it.vectorId.equals("VEC-00", ignoreCase = true) }
+                                    .thenBy { it.vectorId.removePrefix("VEC-").toIntOrNull() ?: 999 }
+                            )
+                            val plan: List<BypassVector> = if (userSelectedSet.isNotEmpty()) {
+                                allNeutralVectors.filter { it.vectorId.uppercase(Locale.US) in userSelectedSet }.ifEmpty { allNeutralVectors }
+                            } else if (cleanIpEngine.isDomesticOrDirectTunnel(prof) && targets.size > 1) {
                                 listOf(VectorCatalog.findVector("VEC-00"))
                             } else {
-                                UriConfigCodec.buildBalancedRacePlan(prof.copy(cachedVectorId = "", preferredVectorId = "AUTO"), cfg).take(12)
-                            }
-
-                            val plan: List<BypassVector> = if (userSelectedSet.isNotEmpty()) {
-                                VectorCatalog.VECTOR_REGISTRY.filter { it.vectorId.uppercase(Locale.US) in userSelectedSet }.ifEmpty { basePlan }
-                            } else {
-                                basePlan
+                                allNeutralVectors
                             }
 
                             // ALAN_V290_P3:interleaved_ab_benchmark
@@ -3135,9 +3134,9 @@ class AlanAutoPilotEngine private constructor(context: Context) : AlanEngineCont
                                             _profiles.value = mut
                                         }
 
+                                        // ALAN_V290_HOTFIX:complete_all_waves
                                         val bestOverall = ranked.first()
                                         winnerForAutoConnect = Triple(bestOverall.targetIndex, bestOverall.boundVector, bestOverall.endpoint)
-                                        if (autoConnect && targets.size == 1) break
                                         if (targets.size > 1) break
                                     }
                                 } finally {
