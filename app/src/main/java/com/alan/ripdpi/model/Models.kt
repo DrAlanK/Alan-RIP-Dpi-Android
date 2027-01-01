@@ -3,7 +3,7 @@ package com.alan.ripdpi.model
 import java.util.Locale
 
 const val APP_NAME = "Alan-RIP-Dpi"
-const val APP_VERSION = "3.0.1"
+const val APP_VERSION = "3.0.2"
 
 enum class EngineState {
     CONNECTED,
@@ -407,7 +407,7 @@ object VectorCatalog {
         // ALAN_V300:vec31_registry
         BypassVector(
             vectorId = "VEC-31",
-            codeName = "Chrome Pad-Rand TLS1.3 (3.5-5.6KB)",
+            codeName = "Chrome Pad-Rand TLS1.3 (3.1-4.3KB)",
             family = "TLS13_PAD",
             summary = "Native TLS 1.3 ownership: Chrome GREASE + shuffled extensions + randomized 3.5-5.6KB RFC-7685 padding before SNI",
             preamble = "none",
@@ -418,7 +418,7 @@ object VectorCatalog {
         ),
         BypassVector(
             vectorId = "VEC-31B",
-            codeName = "Chrome Deep-Pad TLS1.3 (6-9.5KB)",
+            codeName = "Chrome Deep-Pad TLS1.3 (5.2-7.6KB)",
             family = "TLS13_PAD",
             summary = "Deep randomized 6.0-9.5KB RFC-7685 padding before SNI for high-buffer DPI reassembly pipelines",
             preamble = "none",

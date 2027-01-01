@@ -235,18 +235,20 @@ class FullDuplexMutatorBridge(
     val txBytesTotal: AtomicLong = AtomicLong(0L)
     val rxBytesTotal: AtomicLong = AtomicLong(0L)
 
-    // ALAN_V290_HOTFIX:synchronous_bounded_pool
+    // ALAN_V302:io_pool_256
     private val ioPool = ThreadPoolExecutor(
-        4,
-        64,
+        8,
+        256,
         15L,
         TimeUnit.SECONDS,
         SynchronousQueue(),
         ThreadFactory { r -> Thread(r, "AlanBridgeIO").apply { isDaemon = true } }
     ).apply {
         allowCoreThreadTimeOut(true)
-        setRejectedExecutionHandler { _, _ ->
-            // Only drop if all 64 worker threads are genuinely saturated (no queue starvation!)
+        setRejectedExecutionHandler { r, exec ->
+            if (!exec.isShutdown) {
+                Thread(r, "AlanBridgeOverflow").apply { isDaemon = true; start() }
+            }
         }
     }
 
@@ -1770,22 +1772,27 @@ class FullDuplexMutatorBridge(
                 }
             }
 
+            // ALAN_V302:buffered_vec31_duplex
             val sess = tlsSession ?: return
-            val sent0 = sess.sendAppData(initBuf, 0, initLen)
+            val sent0 = sess.sendAppData(initBuf, 0, initLen, flush = true)
             txBytesTotal.addAndGet(sent0.toLong())
             clientSock.soTimeout = 0
 
+            val bufferedClientOut = java.io.BufferedOutputStream(cOut, 65536)
             val downLatch = CountDownLatch(1)
             ioPool.execute {
                 try {
                     while (running.get()) {
-                        val plain = sess.recvAppData() ?: break
-                        if (plain.isNotEmpty()) {
-                            cOut.write(plain)
-                            cOut.flush()
-                            rxBytesTotal.addAndGet(plain.size.toLong())
+                        val nPlain = sess.pumpAppRecordTo(bufferedClientOut)
+                        if (nPlain < 0) break
+                        if (nPlain > 0) {
+                            rxBytesTotal.addAndGet(nPlain.toLong())
+                            if (!sess.hasBufferedInput()) {
+                                bufferedClientOut.flush()
+                            }
                         }
                     }
+                    try { bufferedClientOut.flush() } catch (_: Throwable) {}
                 } catch (t: Throwable) {
                     val msg = t.message.orEmpty()
                     if (msg.contains("reset", true) || msg.contains("ECONNRESET", true)) {
@@ -1793,6 +1800,7 @@ class FullDuplexMutatorBridge(
                     }
                 } finally {
                     try { clientSock.shutdownOutput() } catch (_: Throwable) {}
+                    try { clientSock.shutdownInput() } catch (_: Throwable) {}
                     downLatch.countDown()
                 }
             }
@@ -1802,7 +1810,7 @@ class FullDuplexMutatorBridge(
                 while (running.get()) {
                     val n = cIn.read(upBuf)
                     if (n <= 0) break
-                    val wSent = sess.sendAppData(upBuf, 0, n)
+                    val wSent = sess.sendAppData(upBuf, 0, n, flush = (cIn.available() == 0))
                     txBytesTotal.addAndGet(wSent.toLong())
                 }
             } catch (_: Throwable) {
@@ -1810,7 +1818,7 @@ class FullDuplexMutatorBridge(
                 recycleBuffer(upBuf)
                 try { remoteSock?.shutdownOutput() } catch (_: Throwable) {}
             }
-            try { downLatch.await(2L, TimeUnit.SECONDS) } catch (_: InterruptedException) {}
+            try { downLatch.await(1500L, TimeUnit.MILLISECONDS) } catch (_: InterruptedException) {}
         } catch (_: Throwable) {
         } finally {
             liveSockets.remove(clientSock)

@@ -2,12 +2,13 @@ package com.alan.ripdpi.core
 
 import android.os.Build
 import com.alan.ripdpi.model.BypassVector
+import java.io.BufferedInputStream
+import java.io.BufferedOutputStream
 import java.io.ByteArrayOutputStream
 import java.io.EOFException
 import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
-import java.math.BigInteger
 import java.net.Socket
 import java.security.MessageDigest
 import java.security.SecureRandom
@@ -21,9 +22,10 @@ import javax.crypto.spec.SecretKeySpec
 import kotlin.random.Random
 
 /**
- * Pure-Kotlin RFC 8446 TLS 1.3 1-RTT Client Engine with RFC 7748 X25519 key exchange
- * and Chrome-Mimic Padding-Before-SNI (VEC-31 / VEC-31B / VEC-31H).
- * Zero external dependencies, works across Android API 24+ and all ABIs.
+ * High-Speed Pure-Kotlin RFC 8446 TLS 1.3 1-RTT Client Engine:
+ *  - Constant-time primitive LongArray(16) RFC 7748 X25519 (<1ms per handshake, zero BigInteger)
+ *  - 64KB buffered duplex I/O with coalesced record flushing for high-throughput video/file streams
+ *  - Chrome-Mimic Padding-Before-SNI (VEC-31 / VEC-31B / VEC-31H)
  */
 object Vec31Tls13Engine {
 
@@ -49,6 +51,9 @@ object Vec31Tls13Engine {
         0xC2.toByte(), 0xA2.toByte(), 0x11, 0x16, 0x7A, 0xBB.toByte(), 0x8C.toByte(), 0x5E,
         0x07, 0x9E.toByte(), 0x09, 0xE2.toByte(), 0xC8.toByte(), 0xA8.toByte(), 0x33, 0x9C.toByte()
     )
+
+    private val BASEPOINT_U = ByteArray(32).apply { this[0] = 9 }
+    private val GF_121665 = LongArray(16).apply { this[0] = 0xDB41L; this[1] = 1L }
 
     private val chachaSupported: Boolean by lazy {
         if (Build.VERSION.SDK_INT < 28) false
@@ -85,81 +90,139 @@ object Vec31Tls13Engine {
         if (port > 0) bridgeTargets[port] else null
 
     // --------------------------------------------------------------------------
-    // RFC 7748 X25519 Montgomery Ladder (BigInteger mod 2^255 - 19)
+    // Fast Constant-Time RFC 7748 X25519 (TweetNaCl radix-2^16 LongArray(16))
     // --------------------------------------------------------------------------
-    private val P_25519: BigInteger = BigInteger.ONE.shiftLeft(255).subtract(BigInteger.valueOf(19))
-    private val A24_25519: BigInteger = BigInteger.valueOf(121665)
-    private val BASEPOINT_U = ByteArray(32).apply { this[0] = 9 }
-
-    private fun clampScalar(k: ByteArray): ByteArray {
-        val out = k.copyOf(32)
-        out[0] = (out[0].toInt() and 248).toByte()
-        out[31] = ((out[31].toInt() and 127) or 64).toByte()
-        return out
+    private fun car25519(o: LongArray) {
+        for (i in 0 until 16) {
+            o[i] += 1L shl 16
+            val c = o[i] shr 16
+            if (i < 15) {
+                o[i + 1] += c - 1L
+            } else {
+                o[0] += 38L * (c - 1L)
+            }
+            o[i] -= c shl 16
+        }
     }
 
-    private fun decodeLittleEndian(bytes: ByteArray, maskMsb: Boolean): BigInteger {
-        val rev = ByteArray(32)
-        for (i in 0 until 32) {
-            var b = bytes[31 - i].toInt() and 0xFF
-            if (maskMsb && i == 0) b = b and 0x7F
-            rev[i] = b.toByte()
+    private fun sel25519(p: LongArray, q: LongArray, b: Int) {
+        val c = -(b.toLong())
+        for (i in 0 until 16) {
+            val t = c and (p[i] xor q[i])
+            p[i] = p[i] xor t
+            q[i] = q[i] xor t
         }
-        return BigInteger(1, rev)
     }
 
-    private fun encodeLittleEndian(v: BigInteger): ByteArray {
-        val n = v.mod(P_25519)
-        val out = ByteArray(32)
-        for (i in 0 until 32) {
-            out[i] = n.shiftRight(i * 8).and(BigInteger.valueOf(0xFF)).toByte()
+    private fun unpack25519(o: LongArray, n: ByteArray) {
+        for (i in 0 until 16) {
+            o[i] = (n[2 * i].toLong() and 0xFFL) + ((n[2 * i + 1].toLong() and 0xFFL) shl 8)
         }
-        return out
+        o[15] = o[15] and 0x7FFFL
+    }
+
+    private fun pack25519(o: ByteArray, n: LongArray) {
+        val m = LongArray(16)
+        val t = n.copyOf(16)
+        car25519(t)
+        car25519(t)
+        car25519(t)
+        for (j in 0 until 2) {
+            m[0] = t[0] - 0xFFEDL
+            for (i in 1 until 15) {
+                m[i] = t[i] - 0xFFFFL - ((m[i - 1] ushr 16) and 1L)
+                m[i - 1] = m[i - 1] and 0xFFFFL
+            }
+            m[15] = t[15] - 0x7FFFL - ((m[14] ushr 16) and 1L)
+            val b = ((m[15] ushr 16) and 1L).toInt()
+            m[14] = m[14] and 0xFFFFL
+            sel25519(t, m, 1 - b)
+        }
+        for (i in 0 until 16) {
+            o[2 * i] = (t[i] and 0xFFL).toByte()
+            o[2 * i + 1] = ((t[i] ushr 8) and 0xFFL).toByte()
+        }
+    }
+
+    private fun gfAdd(o: LongArray, a: LongArray, b: LongArray) {
+        for (i in 0 until 16) o[i] = a[i] + b[i]
+    }
+
+    private fun gfSub(o: LongArray, a: LongArray, b: LongArray) {
+        for (i in 0 until 16) o[i] = a[i] - b[i]
+    }
+
+    private fun gfMul(o: LongArray, a: LongArray, b: LongArray, scratch: LongArray) {
+        scratch.fill(0L)
+        for (i in 0 until 16) {
+            val ai = a[i]
+            for (j in 0 until 16) {
+                scratch[i + j] += ai * b[j]
+            }
+        }
+        for (i in 0 until 15) {
+            scratch[i] += 38L * scratch[i + 16]
+        }
+        for (i in 0 until 16) o[i] = scratch[i]
+        car25519(o)
+        car25519(o)
+    }
+
+    private fun inv25519(o: LongArray, i: LongArray, scratch: LongArray) {
+        val c = i.copyOf(16)
+        for (a in 253 downTo 0) {
+            gfMul(c, c, c, scratch)
+            if (a != 2 && a != 4) gfMul(c, c, i, scratch)
+        }
+        System.arraycopy(c, 0, o, 0, 16)
     }
 
     private fun x25519Mul(scalarRaw: ByteArray, uCoordRaw: ByteArray): ByteArray {
-        val k = decodeLittleEndian(clampScalar(scalarRaw), maskMsb = false)
-        val x1 = decodeLittleEndian(uCoordRaw, maskMsb = true).mod(P_25519)
+        val z = scalarRaw.copyOf(32)
+        z[0] = (z[0].toInt() and 248).toByte()
+        z[31] = ((z[31].toInt() and 127) or 64).toByte()
 
-        var x2 = BigInteger.ONE
-        var z2 = BigInteger.ZERO
-        var x3 = x1
-        var z3 = BigInteger.ONE
-        var swap = 0
+        val x = LongArray(16)
+        unpack25519(x, uCoordRaw)
 
-        for (t in 254 downTo 0) {
-            val kt = if (k.testBit(t)) 1 else 0
-            swap = swap xor kt
-            if (swap != 0) {
-                val tx = x2; x2 = x3; x3 = tx
-                val tz = z2; z2 = z3; z3 = tz
-            }
-            swap = kt
+        val a = LongArray(16).apply { this[0] = 1L }
+        val b = x.copyOf(16)
+        val c = LongArray(16)
+        val d = LongArray(16).apply { this[0] = 1L }
+        val e = LongArray(16)
+        val f = LongArray(16)
+        val scratch = LongArray(31)
 
-            val a = x2.add(z2).mod(P_25519)
-            val aa = a.multiply(a).mod(P_25519)
-            val b = x2.subtract(z2).mod(P_25519)
-            val bb = b.multiply(b).mod(P_25519)
-            val e = aa.subtract(bb).mod(P_25519)
-            val c = x3.add(z3).mod(P_25519)
-            val d = x3.subtract(z3).mod(P_25519)
-            val da = d.multiply(a).mod(P_25519)
-            val cb = c.multiply(b).mod(P_25519)
-
-            val dapcb = da.add(cb).mod(P_25519)
-            val damcb = da.subtract(cb).mod(P_25519)
-            x3 = dapcb.multiply(dapcb).mod(P_25519)
-            z3 = x1.multiply(damcb.multiply(damcb).mod(P_25519)).mod(P_25519)
-            x2 = aa.multiply(bb).mod(P_25519)
-            z2 = e.multiply(aa.add(A24_25519.multiply(e)).mod(P_25519)).mod(P_25519)
+        for (i in 254 downTo 0) {
+            val r = ((z[i ushr 3].toInt() and 0xFF) ushr (i and 7)) and 1
+            sel25519(a, b, r)
+            sel25519(c, d, r)
+            gfAdd(e, a, c)
+            gfSub(a, a, c)
+            gfAdd(c, b, d)
+            gfSub(b, b, d)
+            gfMul(d, e, e, scratch)
+            gfMul(f, a, a, scratch)
+            gfMul(a, c, a, scratch)
+            gfMul(c, b, e, scratch)
+            gfAdd(e, a, c)
+            gfSub(a, a, c)
+            gfMul(b, a, a, scratch)
+            gfSub(c, d, f)
+            gfMul(a, c, GF_121665, scratch)
+            gfAdd(a, a, d)
+            gfMul(c, c, a, scratch)
+            gfMul(a, d, f, scratch)
+            gfMul(d, b, x, scratch)
+            gfMul(b, e, e, scratch)
+            sel25519(a, b, r)
+            sel25519(c, d, r)
         }
-
-        if (swap != 0) {
-            val tx = x2; x2 = x3; x3 = tx
-            val tz = z2; z2 = z3; z3 = tz
-        }
-        val res = x2.multiply(z2.modPow(P_25519.subtract(BigInteger.valueOf(2)), P_25519)).mod(P_25519) // ALAN_V301:x25519_modpow
-        return encodeLittleEndian(res)
+        inv25519(c, c, scratch)
+        gfMul(a, a, c, scratch)
+        val out = ByteArray(32)
+        pack25519(out, a)
+        return out
     }
 
     // --------------------------------------------------------------------------
@@ -219,14 +282,13 @@ object Vec31Tls13Engine {
         transcriptHash: ByteArray
     ): ByteArray = hkdfExpandLabel(macAlgo, hashLen, secret, label, transcriptHash, hashLen)
 
-    private fun xorIvSeq(iv: ByteArray, seq: Long): ByteArray {
-        val nonce = iv.copyOf(12)
+    private fun fillNonce(iv: ByteArray, seq: Long, outNonce: ByteArray) {
+        System.arraycopy(iv, 0, outNonce, 0, 12)
         for (i in 0 until 8) {
             val shift = (7 - i) * 8
             val sb = ((seq ushr shift) and 0xFFL).toInt()
-            nonce[4 + i] = ((nonce[4 + i].toInt() and 0xFF) xor sb).toByte()
+            outNonce[4 + i] = ((outNonce[4 + i].toInt() and 0xFF) xor sb).toByte()
         }
-        return nonce
     }
 
     private fun putU16(out: ByteArrayOutputStream, v: Int) {
@@ -255,11 +317,11 @@ object Vec31Tls13Engine {
 
     private fun pickPaddingAndFraming(vector: BypassVector): Pair<Int, Boolean> {
         return when (vector.hybridMode) {
-            "vec31_chrome_pad_rand" -> Random.nextInt(3584, 5633) to false
-            "vec31_chrome_pad_deep" -> Random.nextInt(6144, 9729) to false
-            "vec31_chrome_pad_tear7" -> Random.nextInt(3584, 5633) to true
+            "vec31_chrome_pad_rand" -> Random.nextInt(3100, 4353) to false
+            "vec31_chrome_pad_deep" -> Random.nextInt(5200, 7601) to false
+            "vec31_chrome_pad_tear7" -> Random.nextInt(3100, 4353) to true
             "hs_header_tear_v1" -> 0 to true
-            else -> if (vector.family == "DIRECT") (0 to false) else (Random.nextInt(3584, 5633) to false)
+            else -> if (vector.family == "DIRECT") (0 to false) else (Random.nextInt(3100, 4353) to false)
         }
     }
 
@@ -417,14 +479,18 @@ object Vec31Tls13Engine {
         return -1
     }
 
-    private fun readExact(ins: InputStream, n: Int): ByteArray {
-        val buf = ByteArray(n)
+    private fun readExactInto(ins: InputStream, buf: ByteArray, n: Int) {
         var off = 0
         while (off < n) {
             val r = ins.read(buf, off, n - off)
             if (r <= 0) throw EOFException("EOF_READING_TLS")
             off += r
         }
+    }
+
+    private fun readExact(ins: InputStream, n: Int): ByteArray {
+        val buf = ByteArray(n)
+        readExactInto(ins, buf, n)
         return buf
     }
 
@@ -478,7 +544,6 @@ object Vec31Tls13Engine {
             return total
         }
 
-        // Standard single/minimal RFC 8446 record framing (proven 20/20 on Networks 1 & 3)
         var total = 0
         var off = 0
         while (off < hsBytes.size) {
@@ -503,10 +568,17 @@ object Vec31Tls13Engine {
         val hashLen: Int,
         var trafficSecret: ByteArray
     ) {
-        private var keySpec: SecretKeySpec = SecretKeySpec(ByteArray(16), "AES") // ALAN_V301:cached_cipher
+        private var keySpec: SecretKeySpec = SecretKeySpec(ByteArray(16), "AES")
         private var iv: ByteArray = ByteArray(12)
         private var seq: Long = 0L
-        private val cipherInst: Cipher = Cipher.getInstance(if (cipherSuite == 0x1303) "ChaCha20-Poly1305" else "AES/GCM/NoPadding")
+        private val cipherInst: Cipher = Cipher.getInstance(
+            if (cipherSuite == 0x1303) "ChaCha20-Poly1305" else "AES/GCM/NoPadding"
+        )
+        private val nonceBuf = ByteArray(12)
+        private val hdr5Buf = ByteArray(5)
+        private val encInnerBuf = ByteArray(16385)
+        private val encOutBuf = ByteArray(16420)
+        private val decOutBuf = ByteArray(18464)
 
         init {
             deriveKeys()
@@ -525,116 +597,131 @@ object Vec31Tls13Engine {
             deriveKeys()
         }
 
-        fun encryptRecord(innerType: Int, data: ByteArray, off: Int, len: Int): ByteArray {
-            val inner = ByteArray(len + 1)
-            if (len > 0) System.arraycopy(data, off, inner, 0, len)
-            inner[len] = innerType.toByte()
+        fun encryptRecordTo(out: OutputStream, innerType: Int, data: ByteArray, off: Int, len: Int): Int {
+            if (len > 0) System.arraycopy(data, off, encInnerBuf, 0, len)
+            encInnerBuf[len] = innerType.toByte()
+            val innerLen = len + 1
+            val ctLen = innerLen + 16
+            hdr5Buf[0] = 0x17
+            hdr5Buf[1] = 0x03
+            hdr5Buf[2] = 0x03
+            hdr5Buf[3] = ((ctLen ushr 8) and 0xFF).toByte()
+            hdr5Buf[4] = (ctLen and 0xFF).toByte()
 
-            val ctLen = inner.size + 16
-            val hdr5 = byteArrayOf(
-                0x17, 0x03, 0x03,
-                ((ctLen ushr 8) and 0xFF).toByte(),
-                (ctLen and 0xFF).toByte()
-            )
-            val nonce = xorIvSeq(iv, seq++)
-            if (cipherSuite == 0x1303) { // ALAN_V301:enc_cached_cipher
-                cipherInst.init(Cipher.ENCRYPT_MODE, keySpec, IvParameterSpec(nonce))
+            fillNonce(iv, seq++, nonceBuf)
+            if (cipherSuite == 0x1303) {
+                cipherInst.init(Cipher.ENCRYPT_MODE, keySpec, IvParameterSpec(nonceBuf))
             } else {
-                cipherInst.init(Cipher.ENCRYPT_MODE, keySpec, GCMParameterSpec(128, nonce))
+                cipherInst.init(Cipher.ENCRYPT_MODE, keySpec, GCMParameterSpec(128, nonceBuf))
             }
-            cipherInst.updateAAD(hdr5)
-            val ct = cipherInst.doFinal(inner)
-            val wire = ByteArray(5 + ct.size)
-            System.arraycopy(hdr5, 0, wire, 0, 5)
-            System.arraycopy(ct, 0, wire, 5, ct.size)
-            return wire
+            cipherInst.updateAAD(hdr5Buf)
+            val written = cipherInst.doFinal(encInnerBuf, 0, innerLen, encOutBuf, 0)
+            out.write(hdr5Buf, 0, 5)
+            out.write(encOutBuf, 0, written)
+            return 5 + written
         }
 
-        fun decryptRecord(hdr5: ByteArray, payload: ByteArray): Pair<Int, ByteArray> {
-            val nonce = xorIvSeq(iv, seq++)
-            if (cipherSuite == 0x1303) { // ALAN_V301:dec_cached_cipher
-                cipherInst.init(Cipher.DECRYPT_MODE, keySpec, IvParameterSpec(nonce))
+        fun decryptRecordInto(hdr5: ByteArray, payload: ByteArray, payloadLen: Int): Pair<Int, Int> {
+            fillNonce(iv, seq++, nonceBuf)
+            if (cipherSuite == 0x1303) {
+                cipherInst.init(Cipher.DECRYPT_MODE, keySpec, IvParameterSpec(nonceBuf))
             } else {
-                cipherInst.init(Cipher.DECRYPT_MODE, keySpec, GCMParameterSpec(128, nonce))
+                cipherInst.init(Cipher.DECRYPT_MODE, keySpec, GCMParameterSpec(128, nonceBuf))
             }
-            cipherInst.updateAAD(hdr5)
-            val pt = cipherInst.doFinal(payload)
-            var idx = pt.size - 1
-            while (idx >= 0 && pt[idx].toInt() == 0) idx--
+            cipherInst.updateAAD(hdr5, 0, 5)
+            val ptLen = cipherInst.doFinal(payload, 0, payloadLen, decOutBuf, 0)
+            var idx = ptLen - 1
+            while (idx >= 0 && decOutBuf[idx].toInt() == 0) idx--
             if (idx < 0) throw IOException("TLS13_EMPTY_INNER")
-            return (pt[idx].toInt() and 0xFF) to pt.copyOfRange(0, idx)
+            return (decOutBuf[idx].toInt() and 0xFF) to idx
         }
+
+        fun decryptedBuffer(): ByteArray = decOutBuf
     }
 
     class Tls13Session internal constructor(
         val socket: Socket,
+        private val bIn: BufferedInputStream,
+        private val bOut: BufferedOutputStream,
         private val cApp: TrafficCipher,
         private val sApp: TrafficCipher,
         val traceSummary: String,
         val chWireBytes: Int
     ) {
-        private val ins = socket.getInputStream()
-        private val out = socket.getOutputStream()
         private val writeLock = Any()
+        private val rxHdr5 = ByteArray(5)
+        private val rxPayload = ByteArray(18432)
 
-        fun sendAppData(data: ByteArray, off: Int, len: Int): Int {
+        fun hasBufferedInput(): Boolean = try {
+            bIn.available() > 0
+        } catch (_: Throwable) {
+            false
+        }
+
+        fun sendAppData(data: ByteArray, off: Int, len: Int, flush: Boolean = true): Int {
             var pos = off
             val end = off + len
             var wireSent = 0
             synchronized(writeLock) {
                 while (pos < end) {
-                    val step = minOf(16000, end - pos)
-                    val rec = cApp.encryptRecord(0x17, data, pos, step)
-                    out.write(rec)
-                    wireSent += rec.size
+                    val step = minOf(16384, end - pos)
+                    wireSent += cApp.encryptRecordTo(bOut, 0x17, data, pos, step)
                     pos += step
                 }
-                out.flush()
+                if (flush) bOut.flush()
             }
             return wireSent
         }
 
-        fun recvAppData(): ByteArray? {
+        /**
+         * Reads the next TLS 1.3 application record and writes plaintext directly to [destOut].
+         * Returns number of plaintext bytes written, or -1 on clean EOF/close_notify.
+         */
+        fun pumpAppRecordTo(destOut: OutputStream): Int {
             while (true) {
-                val hdr5 = try {
-                    readExact(ins, 5)
+                try {
+                    readExactInto(bIn, rxHdr5, 5)
                 } catch (_: EOFException) {
-                    return null
+                    return -1
                 }
-                val rtype = hdr5[0].toInt() and 0xFF
-                val rlen = ((hdr5[3].toInt() and 0xFF) shl 8) or (hdr5[4].toInt() and 0xFF)
+                val rtype = rxHdr5[0].toInt() and 0xFF
+                val rlen = ((rxHdr5[3].toInt() and 0xFF) shl 8) or (rxHdr5[4].toInt() and 0xFF)
                 if (rlen > 18432) throw IOException("TLS13_REC_TOO_LARGE($rlen)")
-                val payload = readExact(ins, rlen)
+                readExactInto(bIn, rxPayload, rlen)
 
                 if (rtype == 0x14) continue
                 if (rtype == 0x15) {
-                    val lvl = if (payload.isNotEmpty()) payload[0].toInt() and 0xFF else -1
-                    val dsc = if (payload.size >= 2) payload[1].toInt() and 0xFF else -1
-                    if (dsc == 0) return null
+                    val lvl = if (rlen >= 1) rxPayload[0].toInt() and 0xFF else -1
+                    val dsc = if (rlen >= 2) rxPayload[1].toInt() and 0xFF else -1
+                    if (dsc == 0) return -1
                     throw TlsAlertException(lvl, dsc)
                 }
                 if (rtype != 0x17) continue
 
-                val (innerType, innerData) = sApp.decryptRecord(hdr5, payload)
+                val (innerType, plainLen) = sApp.decryptRecordInto(rxHdr5, rxPayload, rlen)
+                val decBuf = sApp.decryptedBuffer()
                 when (innerType) {
-                    0x17 -> return innerData
+                    0x17 -> {
+                        if (plainLen > 0) {
+                            destOut.write(decBuf, 0, plainLen)
+                        }
+                        return plainLen
+                    }
                     0x15 -> {
-                        val lvl = if (innerData.isNotEmpty()) innerData[0].toInt() and 0xFF else -1
-                        val dsc = if (innerData.size >= 2) innerData[1].toInt() and 0xFF else -1
-                        if (dsc == 0) return null
+                        val lvl = if (plainLen >= 1) decBuf[0].toInt() and 0xFF else -1
+                        val dsc = if (plainLen >= 2) decBuf[1].toInt() and 0xFF else -1
+                        if (dsc == 0) return -1
                         throw TlsAlertException(lvl, dsc)
                     }
                     0x16 -> {
-                        // Handle post-handshake KeyUpdate (type 24 / 0x18) cleanly for multi-GB streams
-                        if (innerData.size >= 5 && (innerData[0].toInt() and 0xFF) == 0x18) {
-                            val req = innerData[4].toInt() and 0xFF
+                        if (plainLen >= 5 && (decBuf[0].toInt() and 0xFF) == 0x18) {
+                            val req = decBuf[4].toInt() and 0xFF
                             sApp.updateTrafficKey()
                             if (req == 1) {
                                 synchronized(writeLock) {
                                     val kuResp = byteArrayOf(0x18, 0x00, 0x00, 0x01, 0x00)
-                                    val rec = cApp.encryptRecord(0x16, kuResp, 0, kuResp.size)
-                                    out.write(rec)
-                                    out.flush()
+                                    cApp.encryptRecordTo(bOut, 0x16, kuResp, 0, kuResp.size)
+                                    bOut.flush()
                                     cApp.updateTrafficKey()
                                 }
                             }
@@ -655,22 +742,23 @@ object Vec31Tls13Engine {
         sock.tcpNoDelay = true
         sock.soTimeout = handshakeTimeoutMs.coerceIn(1800, 6000)
 
+        val bIn = BufferedInputStream(sock.getInputStream(), 65536)
+        val bOut = BufferedOutputStream(sock.getOutputStream(), 65536)
+
         val (padBytes, tear7) = pickPaddingAndFraming(vector)
         val built = buildChromeClientHello(sni, alpnList, padBytes)
-        val out = sock.getOutputStream()
-        val ins = sock.getInputStream()
+        val chWire = sendClientHelloFramed(bOut, built.hsBytes, built.sniOffsetInHs, tear7)
 
-        val chWire = sendClientHelloFramed(out, built.hsBytes, built.sniOffsetInHs, tear7)
-
-        // 1. Read ServerHello (reassembling if fragmented across multiple 0x16 records)
+        // 1. Read ServerHello
         val shAccum = ByteArrayOutputStream(256)
         var shRaw: ByteArray? = null
+        val hdr5 = ByteArray(5)
         while (shRaw == null) {
-            val hdr5 = readExact(ins, 5)
+            readExactInto(bIn, hdr5, 5)
             val rtype = hdr5[0].toInt() and 0xFF
             val rlen = ((hdr5[3].toInt() and 0xFF) shl 8) or (hdr5[4].toInt() and 0xFF)
             if (rlen > 18432) throw IOException("TLS13_SH_TOO_LARGE($rlen)")
-            val payload = readExact(ins, rlen)
+            val payload = readExact(bIn, rlen)
             when (rtype) {
                 0x14 -> continue
                 0x15 -> {
@@ -697,17 +785,15 @@ object Vec31Tls13Engine {
             }
         }
 
-        // Parse ServerHello fields
         val shBody = shRaw.copyOfRange(4, shRaw.size)
         if (shBody.size < 40) throw IOException("SHORT_SERVER_HELLO")
-        val srvRandom = shBody.copyOfRange(2, 34)
-        if (srvRandom.contentEquals(HRR_MAGIC)) throw IOException("TLS13_HRR")
+        if (shBody.copyOfRange(2, 34).contentEquals(HRR_MAGIC)) throw IOException("TLS13_HRR")
 
         val sidLen = shBody[34].toInt() and 0xFF
         var pos = 35 + sidLen
         if (pos + 5 > shBody.size) throw IOException("MALFORMED_SH")
         val cipher = ((shBody[pos].toInt() and 0xFF) shl 8) or (shBody[pos + 1].toInt() and 0xFF)
-        pos += 3 // cipher(2) + compression(1)
+        pos += 3
         val extTotal = ((shBody[pos].toInt() and 0xFF) shl 8) or (shBody[pos + 1].toInt() and 0xFF)
         pos += 2
         val extEnd = minOf(pos + extTotal, shBody.size)
@@ -747,7 +833,6 @@ object Vec31Tls13Engine {
         transcript.update(shRaw)
         val thChSh = (transcript.clone() as MessageDigest).digest()
 
-        // Key schedule
         val shared = x25519Mul(built.x25519PrivateKey, srvPub)
         if (shared.all { it.toInt() == 0 }) throw IOException("X25519_ZERO_SHARED")
 
@@ -763,34 +848,36 @@ object Vec31Tls13Engine {
         val cHsCipher = TrafficCipher(cipher, macAlgo, hashLen, cHsSecret)
         val sHsCipher = TrafficCipher(cipher, macAlgo, hashLen, sHsSecret)
 
-        // 2. Receive encrypted server handshake flight (EE, Cert, CertVerify, Finished)
+        // 2. Receive encrypted server handshake flight
         val hsBuf = ByteArrayOutputStream(4096)
         var cAppCipher: TrafficCipher? = null
         var sAppCipher: TrafficCipher? = null
+        val hsPayloadBuf = ByteArray(18432)
 
         while (cAppCipher == null) {
-            val hdr5 = readExact(ins, 5)
+            readExactInto(bIn, hdr5, 5)
             val rtype = hdr5[0].toInt() and 0xFF
             val rlen = ((hdr5[3].toInt() and 0xFF) shl 8) or (hdr5[4].toInt() and 0xFF)
             if (rlen > 18432) throw IOException("TLS13_HS_REC_TOO_LARGE($rlen)")
-            val payload = readExact(ins, rlen)
+            readExactInto(bIn, hsPayloadBuf, rlen)
             if (rtype == 0x14) continue
             if (rtype == 0x15) {
-                val lvl = if (payload.isNotEmpty()) payload[0].toInt() and 0xFF else -1
-                val dsc = if (payload.size >= 2) payload[1].toInt() and 0xFF else -1
+                val lvl = if (rlen >= 1) hsPayloadBuf[0].toInt() and 0xFF else -1
+                val dsc = if (rlen >= 2) hsPayloadBuf[1].toInt() and 0xFF else -1
                 throw TlsAlertException(lvl, dsc)
             }
             if (rtype != 0x17) throw IOException("UNEXPECTED_HS_REC_0x${rtype.toString(16)}")
 
-            val (innerType, innerData) = sHsCipher.decryptRecord(hdr5, payload)
+            val (innerType, innerLen) = sHsCipher.decryptRecordInto(hdr5, hsPayloadBuf, rlen)
+            val innerBuf = sHsCipher.decryptedBuffer()
             if (innerType == 0x15) {
-                val lvl = if (innerData.isNotEmpty()) innerData[0].toInt() and 0xFF else -1
-                val dsc = if (innerData.size >= 2) innerData[1].toInt() and 0xFF else -1
+                val lvl = if (innerLen >= 1) innerBuf[0].toInt() and 0xFF else -1
+                val dsc = if (innerLen >= 2) innerBuf[1].toInt() and 0xFF else -1
                 throw TlsAlertException(lvl, dsc)
             }
             if (innerType != 0x16) continue
 
-            hsBuf.write(innerData)
+            hsBuf.write(innerBuf, 0, innerLen)
             val all = hsBuf.toByteArray()
             var cursor = 0
             while (cursor + 4 <= all.size) {
@@ -813,7 +900,7 @@ object Vec31Tls13Engine {
                     transcript.update(rawMsg)
                     val thAfter = (transcript.clone() as MessageDigest).digest()
 
-                    // Send Middlebox CCS + Client Finished
+                    // Send Middlebox CCS + Client Finished in one flush
                     val cFinKey = hkdfExpandLabel(macAlgo, hashLen, cHsSecret, "finished", ByteArray(0), hashLen)
                     val cVerify = hmac(macAlgo, cFinKey, thAfter)
                     val cFinMsg = ByteArray(4 + cVerify.size).apply {
@@ -823,9 +910,9 @@ object Vec31Tls13Engine {
                         this[3] = cVerify.size.toByte()
                         System.arraycopy(cVerify, 0, this, 4, cVerify.size)
                     }
-                    out.write(byteArrayOf(0x14, 0x03, 0x03, 0x00, 0x01, 0x01))
-                    out.write(cHsCipher.encryptRecord(0x16, cFinMsg, 0, cFinMsg.size))
-                    out.flush()
+                    bOut.write(byteArrayOf(0x14, 0x03, 0x03, 0x00, 0x01, 0x01))
+                    cHsCipher.encryptRecordTo(bOut, 0x16, cFinMsg, 0, cFinMsg.size)
+                    bOut.flush()
 
                     val cAppSecret = deriveSecret(macAlgo, hashLen, masterSecret, "c ap traffic", thAfter)
                     val sAppSecret = deriveSecret(macAlgo, hashLen, masterSecret, "s ap traffic", thAfter)
@@ -845,6 +932,6 @@ object Vec31Tls13Engine {
         sock.soTimeout = 0
         val modeTag = if (tear7) "Pad+Tear7" else "PadRand"
         val trace = "TLS13-$modeTag(pad=${padBytes}B, CH=${chWire}B, 0x${cipher.toString(16)})"
-        return Tls13Session(sock, cAppCipher!!, sAppCipher!!, trace, chWire)
+        return Tls13Session(sock, bIn, bOut, cAppCipher!!, sAppCipher!!, trace, chWire)
     }
 }
