@@ -664,7 +664,7 @@ object Vec31Tls13Engine {
             var wireSent = 0
             synchronized(writeLock) {
                 while (pos < end) {
-                    val step = minOf(16384, end - pos)
+                    val step = minOf(16000, end - pos) // ALAN_V303:step_16000
                     wireSent += cApp.encryptRecordTo(bOut, 0x17, data, pos, step)
                     pos += step
                 }

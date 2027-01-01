@@ -1772,27 +1772,22 @@ class FullDuplexMutatorBridge(
                 }
             }
 
-            // ALAN_V302:buffered_vec31_duplex
+            // ALAN_V303:zero_deadlock_vec31_duplex
             val sess = tlsSession ?: return
             val sent0 = sess.sendAppData(initBuf, 0, initLen, flush = true)
             txBytesTotal.addAndGet(sent0.toLong())
             clientSock.soTimeout = 0
 
-            val bufferedClientOut = java.io.BufferedOutputStream(cOut, 65536)
             val downLatch = CountDownLatch(1)
             ioPool.execute {
                 try {
                     while (running.get()) {
-                        val nPlain = sess.pumpAppRecordTo(bufferedClientOut)
+                        val nPlain = sess.pumpAppRecordTo(cOut)
                         if (nPlain < 0) break
                         if (nPlain > 0) {
                             rxBytesTotal.addAndGet(nPlain.toLong())
-                            if (!sess.hasBufferedInput()) {
-                                bufferedClientOut.flush()
-                            }
                         }
                     }
-                    try { bufferedClientOut.flush() } catch (_: Throwable) {}
                 } catch (t: Throwable) {
                     val msg = t.message.orEmpty()
                     if (msg.contains("reset", true) || msg.contains("ECONNRESET", true)) {
@@ -1800,7 +1795,6 @@ class FullDuplexMutatorBridge(
                     }
                 } finally {
                     try { clientSock.shutdownOutput() } catch (_: Throwable) {}
-                    try { clientSock.shutdownInput() } catch (_: Throwable) {}
                     downLatch.countDown()
                 }
             }
@@ -1810,7 +1804,7 @@ class FullDuplexMutatorBridge(
                 while (running.get()) {
                     val n = cIn.read(upBuf)
                     if (n <= 0) break
-                    val wSent = sess.sendAppData(upBuf, 0, n, flush = (cIn.available() == 0))
+                    val wSent = sess.sendAppData(upBuf, 0, n, flush = true)
                     txBytesTotal.addAndGet(wSent.toLong())
                 }
             } catch (_: Throwable) {
