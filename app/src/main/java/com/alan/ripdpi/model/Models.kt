@@ -3,7 +3,7 @@ package com.alan.ripdpi.model
 import java.util.Locale
 
 const val APP_NAME = "Alan-RIP-Dpi"
-const val APP_VERSION = "2.9.0"
+const val APP_VERSION = "3.0.0"
 
 enum class EngineState {
     CONNECTED,
@@ -66,8 +66,8 @@ data class BypassVector(
 
 object VectorCatalog {
 
-    val AUTOPILOT_PRIORITY_IDS: List<String> = listOf( // ALAN_V290_P2:priority_ids
-        "VEC-30", "VEC-29", "VEC-27", "VEC-28", "VEC-24", "VEC-25", "VEC-26",
+    val AUTOPILOT_PRIORITY_IDS: List<String> = listOf( // ALAN_V300:prio_v31
+        "VEC-31", "VEC-31B", "VEC-31H", "VEC-30", "VEC-29", "VEC-27", "VEC-28", "VEC-24", "VEC-25", "VEC-26",
         "VEC-19", "VEC-20", "VEC-21", "VEC-22", "VEC-01",
         "VEC-18", "VEC-17", "VEC-23", "VEC-04", "VEC-02",
         "VEC-03", "VEC-05", "VEC-06", "VEC-07", "VEC-08",
@@ -75,8 +75,8 @@ object VectorCatalog {
         "VEC-13", "VEC-14", "VEC-12", "VEC-00"
     )
 
-    val FAST_LAB_VECTOR_IDS: List<String> = listOf( // ALAN_V290_P2:fast_lab_ids
-        "VEC-30", "VEC-29", "VEC-27", "VEC-28", "VEC-24", "VEC-25", "VEC-26",
+    val FAST_LAB_VECTOR_IDS: List<String> = listOf( // ALAN_V300:fast_lab_v31
+        "VEC-31", "VEC-31B", "VEC-31H", "VEC-30", "VEC-29", "VEC-27", "VEC-28", "VEC-24", "VEC-25", "VEC-26",
         "VEC-21", "VEC-22", "VEC-23", "VEC-01", "VEC-18",
         "VEC-17", "VEC-19", "VEC-20", "VEC-04", "VEC-00"
     )
@@ -404,6 +404,40 @@ object VectorCatalog {
             hybridMode = "fastpath_nic_offload_bypass",
             coalesceFlight2 = false
         ),
+        // ALAN_V300:vec31_registry
+        BypassVector(
+            vectorId = "VEC-31",
+            codeName = "Chrome Pad-Rand TLS1.3 (3.5-5.6KB)",
+            family = "TLS13_PAD",
+            summary = "Native TLS 1.3 ownership: Chrome GREASE + shuffled extensions + randomized 3.5-5.6KB RFC-7685 padding before SNI",
+            preamble = "none",
+            outerVersion = 0x0301,
+            urgentMode = "none",
+            hybridMode = "vec31_chrome_pad_rand",
+            coalesceFlight2 = false
+        ),
+        BypassVector(
+            vectorId = "VEC-31B",
+            codeName = "Chrome Deep-Pad TLS1.3 (6-9.5KB)",
+            family = "TLS13_PAD",
+            summary = "Deep randomized 6.0-9.5KB RFC-7685 padding before SNI for high-buffer DPI reassembly pipelines",
+            preamble = "none",
+            outerVersion = 0x0301,
+            urgentMode = "none",
+            hybridMode = "vec31_chrome_pad_deep",
+            coalesceFlight2 = false
+        ),
+        BypassVector(
+            vectorId = "VEC-31H",
+            codeName = "Chrome Pad + 7B Header-Tear",
+            family = "TLS13_PAD",
+            summary = "Hybrid native TLS 1.3: randomized 3.5-5.6KB padding before SNI + 7-byte Record 1 handshake tear",
+            preamble = "none",
+            outerVersion = 0x0301,
+            urgentMode = "none",
+            hybridMode = "vec31_chrome_pad_tear7",
+            coalesceFlight2 = false
+        ),
         // ALAN_V290_P2:novel_vectors_v30_v29
         BypassVector(
             vectorId = "VEC-30",
@@ -455,9 +489,9 @@ object VectorCatalog {
     fun getById(vectorId: String): BypassVector = findVector(vectorId)
 
     fun filterVectorsByMode(engineMode: String): List<BypassVector> {
-        val pool = when (engineMode.lowercase(Locale.US)) {
-            "fragment_only" -> RAW_REGISTRY.filter { it.family in setOf("FRAGMENT", "COALESCE", "DIRECT") }
-            "proprietary_only" -> RAW_REGISTRY.filter { it.family in setOf("PROPRIETARY", "COALESCE", "DIRECT") }
+        val pool = when (engineMode.lowercase(Locale.US)) { // ALAN_V300:filter_tls13_pad
+            "fragment_only" -> RAW_REGISTRY.filter { it.family in setOf("TLS13_PAD", "FRAGMENT", "COALESCE", "DIRECT") }
+            "proprietary_only" -> RAW_REGISTRY.filter { it.family in setOf("TLS13_PAD", "PROPRIETARY", "COALESCE", "DIRECT") }
             else -> RAW_REGISTRY
         }
         return pool.sortedBy { PRIORITY_RANK[it.vectorId] ?: 999 }

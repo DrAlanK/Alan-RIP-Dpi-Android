@@ -632,6 +632,7 @@ class FullDuplexMutatorBridge(
 
     fun stop() {
         running.set(false)
+        Vec31Tls13Engine.unregisterBridgeTarget(boundPort) // ALAN_V300:unregister_on_stop
         try { serverSocket?.close() } catch (_: Throwable) {}
         serverSocket = null
         drainWarmPool()
@@ -1258,6 +1259,13 @@ class FullDuplexMutatorBridge(
                 cOut.flush()
             }
 
+            // ALAN_V300:vec31_session_dispatch
+            val vec31Target = if (!socks5DynamicMode) Vec31Tls13Engine.getBridgeTarget(boundPort) else null
+            if (vec31Target != null) {
+                handleVec31TlsSession(clientSock, sid, cfg, effectiveHost, effectivePort, vec31Target)
+                return
+            }
+
             var activeVec = cfg.vector
             var sessionTxBytes = 0L
             var pendingServerReply: ByteArray? = null
@@ -1678,6 +1686,124 @@ class FullDuplexMutatorBridge(
             remoteSock?.let { liveSockets.remove(it) }
             try { clientPfd?.close() } catch (_: Throwable) {}
             try { remotePfd?.close() } catch (_: Throwable) {}
+            try { clientSock.close() } catch (_: Throwable) {}
+            try { remoteSock?.close() } catch (_: Throwable) {}
+        }
+    }
+
+    // ALAN_V300:vec31_session_impl
+    private fun handleVec31TlsSession(
+        clientSock: Socket,
+        sid: Int,
+        cfg: RouteConfig,
+        effectiveHost: String,
+        effectivePort: Int,
+        tlsTarget: Vec31Tls13Engine.BridgeTlsTarget
+    ) {
+        var remoteSock: Socket? = null
+        try {
+            val cIn = clientSock.getInputStream()
+            val cOut = clientSock.getOutputStream()
+            clientSock.soTimeout = HANDSHAKE_READ_TIMEOUT_MS
+            val initBuf = ByteArray(16384)
+            val initLen = try { cIn.read(initBuf) } catch (_: Throwable) { -1 }
+            if (initLen <= 0) return
+
+            val addrs = resolveAllTargetAddresses(effectiveHost)
+            if (addrs.isEmpty()) return
+            val orderedAddrs = addrs.sortedBy {
+                if (isPathInCooldown("${it.hostAddress}:$effectivePort:${cfg.vector.vectorId}")) 1 else 0
+            }
+
+            var tlsSession: Vec31Tls13Engine.Tls13Session? = null
+            var usedPathKey = "$effectiveHost:$effectivePort:${cfg.vector.vectorId}"
+
+            for (attempt in 0 until minOf(2, orderedAddrs.size)) {
+                val targetAddr = orderedAddrs[attempt]
+                val pathKey = "${targetAddr.hostAddress}:$effectivePort:${cfg.vector.vectorId}"
+                var candidateSock: Socket? = null
+                try {
+                    val warm = if (attempt == 0) borrowWarmSocket(cfg.routeSignature) else null
+                    val (opened, tcpMs) = if (warm != null) {
+                        warm.socket to warm.tcpMs
+                    } else {
+                        openTunedRemoteSocket(targetAddr, effectivePort, computeAdaptiveConnectTimeoutMs())
+                    }
+                    candidateSock = opened
+                    val sess = Vec31Tls13Engine.performHandshake(
+                        sock = opened,
+                        sni = tlsTarget.sni,
+                        alpnList = tlsTarget.alpn,
+                        vector = cfg.vector,
+                        handshakeTimeoutMs = maxOf(2800, computeAdaptiveFirstByteTimeoutMs() + 1200)
+                    )
+                    tlsSession = sess
+                    remoteSock = opened
+                    usedPathKey = pathKey
+                    liveSockets[opened] = System.currentTimeMillis()
+                    txBytesTotal.addAndGet(sess.chWireBytes.toLong())
+                    recordRttSuccess(tcpMs, pathKey)
+                    if (verboseSessionLogs || sid <= 4) {
+                        onLog?.invoke("[S#%04d] VEC31 %s:%d TCP=%dms | %s: %s".format(sid, targetAddr.hostAddress, effectivePort, tcpMs, cfg.vector.vectorId, sess.traceSummary))
+                    }
+                    break
+                } catch (t: Throwable) {
+                    val reason = if (t is Vec31Tls13Engine.TlsAlertException) {
+                        onLog?.invoke("[TLS-Alert] ${cfg.vector.vectorId} rejected (desc=${t.desc}) @ ${targetAddr.hostAddress}")
+                        "TLS_ALERT_${t.desc}"
+                    } else {
+                        classifyBridgeFailure(t)
+                    }
+                    markPathDead(pathKey, reason)
+                    try { candidateSock?.close() } catch (_: Throwable) {}
+                }
+            }
+
+            val sess = tlsSession ?: return
+            val sent0 = sess.sendAppData(initBuf, 0, initLen)
+            txBytesTotal.addAndGet(sent0.toLong())
+            clientSock.soTimeout = 0
+
+            val downLatch = CountDownLatch(1)
+            ioPool.execute {
+                try {
+                    while (running.get()) {
+                        val plain = sess.recvAppData() ?: break
+                        if (plain.isNotEmpty()) {
+                            cOut.write(plain)
+                            cOut.flush()
+                            rxBytesTotal.addAndGet(plain.size.toLong())
+                        }
+                    }
+                } catch (t: Throwable) {
+                    val msg = t.message.orEmpty()
+                    if (msg.contains("reset", true) || msg.contains("ECONNRESET", true)) {
+                        markPathDead(usedPathKey, "STREAM_RST")
+                    }
+                } finally {
+                    try { clientSock.shutdownOutput() } catch (_: Throwable) {}
+                    downLatch.countDown()
+                }
+            }
+
+            val upBuf = borrowBuffer()
+            try {
+                while (running.get()) {
+                    val n = cIn.read(upBuf)
+                    if (n <= 0) break
+                    val wSent = sess.sendAppData(upBuf, 0, n)
+                    txBytesTotal.addAndGet(wSent.toLong())
+                }
+            } catch (_: Throwable) {
+            } finally {
+                recycleBuffer(upBuf)
+                try { remoteSock?.shutdownOutput() } catch (_: Throwable) {}
+            }
+            try { downLatch.await(2L, TimeUnit.SECONDS) } catch (_: InterruptedException) {}
+        } catch (_: Throwable) {
+        } finally {
+            liveSockets.remove(clientSock)
+            remoteSock?.let { liveSockets.remove(it) }
             try { clientSock.close() } catch (_: Throwable) {}
             try { remoteSock?.close() } catch (_: Throwable) {}
         }

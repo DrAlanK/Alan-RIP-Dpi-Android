@@ -39,6 +39,27 @@ data class EgressGeoInfo(
     val countryCode: String
 )
 
+// ALAN_V300:full_ip_details_model
+data class FullIpDetails(
+    val ok: Boolean = false,
+    val ip: String = "—",
+    val countryCode: String = "UN",
+    val countryNameEn: String = "Unknown",
+    val countryNameFa: String = "نامشخص",
+    val flagEmoji: String = "🌐",
+    val region: String = "—",
+    val city: String = "—",
+    val continent: String = "—",
+    val isp: String = "—",
+    val org: String = "—",
+    val asn: String = "—",
+    val timezone: String = "—",
+    val coordinates: String = "—",
+    val source: String = "—",
+    val viaProxy: Boolean = false,
+    val error: String = ""
+)
+
 data class LaneGeoPingResult(
     val ok: Boolean,
     val latencyMs: Int,
@@ -436,6 +457,182 @@ object TunnelStreamVerifier {
     }
 
     fun resolveEgressIp(httpPort: Int): String = resolveEgressEndpoint(httpPort).ip
+
+    // ALAN_V300:fetch_full_ip_details
+    fun fetchFullIpDetails(httpPort: Int, useProxy: Boolean, timeoutMs: Long = 5200L): FullIpDetails {
+        val builder = sharedBaseClient.newBuilder()
+            .connectTimeout(timeoutMs, TimeUnit.MILLISECONDS)
+            .readTimeout(timeoutMs, TimeUnit.MILLISECONDS)
+            .callTimeout(timeoutMs + 1500L, TimeUnit.MILLISECONDS)
+            .followRedirects(true)
+            .followSslRedirects(true)
+            .retryOnConnectionFailure(false)
+            .connectionPool(ConnectionPool(1, 10, TimeUnit.SECONDS))
+        if (useProxy && httpPort > 0) {
+            builder.proxy(Proxy(Proxy.Type.HTTP, InetSocketAddress("127.0.0.1", httpPort)))
+        }
+        val client = builder.build()
+
+        fun normCode(raw: String): String {
+            val c = raw.trim().uppercase(java.util.Locale.US)
+            return when {
+                c == "UK" -> "GB"
+                c.length == 2 && c != "XX" -> c
+                else -> "UN"
+            }
+        }
+
+        try {
+            // 1. ipwho.is (rich JSON over HTTPS)
+            try {
+                val r = Request.Builder().url("https://ipwho.is/").header("User-Agent", "Mozilla/5.0 Chrome/131.0.0.0").get().build()
+                client.newCall(r).execute().use { resp ->
+                    if (resp.isSuccessful) {
+                        val j = JSONObject(resp.body?.string().orEmpty())
+                        val ip = j.optString("ip", "").trim()
+                        if (j.optBoolean("success", true) && ip.isNotEmpty()) {
+                            val cc = normCode(j.optString("country_code", ""))
+                            val spec = com.alan.ripdpi.model.CountryPaletteRegistry.resolveByCode(cc)
+                            val conn = j.optJSONObject("connection")
+                            val tz = j.optJSONObject("timezone")
+                            val lat = j.optDouble("latitude", Double.NaN)
+                            val lon = j.optDouble("longitude", Double.NaN)
+                            val coords = if (!lat.isNaN() && !lon.isNaN()) {
+                                String.format(java.util.Locale.US, "%.3f, %.3f", lat, lon)
+                            } else "—"
+                            val asnNum = conn?.optInt("asn", 0) ?: 0
+                            val tzId = tz?.optString("id", "").orEmpty()
+                            val tzUtc = tz?.optString("utc", "").orEmpty()
+                            return FullIpDetails(
+                                ok = true,
+                                ip = ip,
+                                countryCode = cc,
+                                countryNameEn = j.optString("country", spec.nameFa).ifBlank { spec.nameFa },
+                                countryNameFa = spec.nameFa,
+                                flagEmoji = spec.flagEmoji,
+                                region = j.optString("region", "—").ifBlank { "—" },
+                                city = j.optString("city", "—").ifBlank { "—" },
+                                continent = j.optString("continent", "—").ifBlank { "—" },
+                                isp = conn?.optString("isp", "—").orEmpty().ifBlank { "—" },
+                                org = conn?.optString("org", "—").orEmpty().ifBlank { "—" },
+                                asn = if (asnNum > 0) "AS$asnNum" else "—",
+                                timezone = if (tzId.isNotBlank()) "$tzId ($tzUtc)".trim() else "—",
+                                coordinates = coords,
+                                source = "ipwho.is",
+                                viaProxy = useProxy
+                            )
+                        }
+                    }
+                }
+            } catch (_: Throwable) {}
+
+            // 2. ip-api.com (rich JSON fallback)
+            try {
+                val r = Request.Builder()
+                    .url("http://ip-api.com/json/?fields=status,country,countryCode,regionName,city,lat,lon,timezone,isp,org,as,query")
+                    .header("User-Agent", "Mozilla/5.0").get().build()
+                client.newCall(r).execute().use { resp ->
+                    if (resp.isSuccessful) {
+                        val j = JSONObject(resp.body?.string().orEmpty())
+                        val ip = j.optString("query", "").trim()
+                        if (ip.isNotEmpty()) {
+                            val cc = normCode(j.optString("countryCode", ""))
+                            val spec = com.alan.ripdpi.model.CountryPaletteRegistry.resolveByCode(cc)
+                            val lat = j.optDouble("lat", Double.NaN)
+                            val lon = j.optDouble("lon", Double.NaN)
+                            val coords = if (!lat.isNaN() && !lon.isNaN()) {
+                                String.format(java.util.Locale.US, "%.3f, %.3f", lat, lon)
+                            } else "—"
+                            return FullIpDetails(
+                                ok = true,
+                                ip = ip,
+                                countryCode = cc,
+                                countryNameEn = j.optString("country", spec.nameFa).ifBlank { spec.nameFa },
+                                countryNameFa = spec.nameFa,
+                                flagEmoji = spec.flagEmoji,
+                                region = j.optString("regionName", "—").ifBlank { "—" },
+                                city = j.optString("city", "—").ifBlank { "—" },
+                                isp = j.optString("isp", "—").ifBlank { "—" },
+                                org = j.optString("org", "—").ifBlank { "—" },
+                                asn = j.optString("as", "—").substringBefore(" ").ifBlank { "—" },
+                                timezone = j.optString("timezone", "—").ifBlank { "—" },
+                                coordinates = coords,
+                                source = "ip-api.com",
+                                viaProxy = useProxy
+                            )
+                        }
+                    }
+                }
+            } catch (_: Throwable) {}
+
+            // 3. ipinfo.io
+            try {
+                val r = Request.Builder().url("https://ipinfo.io/json").header("User-Agent", "Mozilla/5.0").get().build()
+                client.newCall(r).execute().use { resp ->
+                    if (resp.isSuccessful) {
+                        val j = JSONObject(resp.body?.string().orEmpty())
+                        val ip = j.optString("ip", "").trim()
+                        if (ip.isNotEmpty()) {
+                            val cc = normCode(j.optString("country", ""))
+                            val spec = com.alan.ripdpi.model.CountryPaletteRegistry.resolveByCode(cc)
+                            val orgFull = j.optString("org", "—")
+                            val asnTok = if (orgFull.startsWith("AS")) orgFull.substringBefore(" ") else "—"
+                            return FullIpDetails(
+                                ok = true,
+                                ip = ip,
+                                countryCode = cc,
+                                countryNameEn = cc,
+                                countryNameFa = spec.nameFa,
+                                flagEmoji = spec.flagEmoji,
+                                region = j.optString("region", "—").ifBlank { "—" },
+                                city = j.optString("city", "—").ifBlank { "—" },
+                                isp = orgFull.substringAfter(" ", orgFull).ifBlank { "—" },
+                                org = orgFull.ifBlank { "—" },
+                                asn = asnTok,
+                                timezone = j.optString("timezone", "—").ifBlank { "—" },
+                                coordinates = j.optString("loc", "—").ifBlank { "—" },
+                                source = "ipinfo.io",
+                                viaProxy = useProxy
+                            )
+                        }
+                    }
+                }
+            } catch (_: Throwable) {}
+
+            // 4. Cloudflare trace fallback
+            try {
+                val r = Request.Builder().url(URL_CF_TRACE).header("User-Agent", "Mozilla/5.0").get().build()
+                client.newCall(r).execute().use { resp ->
+                    if (resp.isSuccessful) {
+                        val kv = HashMap<String, String>()
+                        resp.body?.string().orEmpty().lineSequence().forEach { ln ->
+                            if (ln.contains("=")) kv[ln.substringBefore("=").trim()] = ln.substringAfter("=").trim()
+                        }
+                        val ip = kv["ip"].orEmpty()
+                        if (ip.isNotEmpty()) {
+                            val cc = normCode(kv["loc"].orEmpty())
+                            val spec = com.alan.ripdpi.model.CountryPaletteRegistry.resolveByCode(cc)
+                            return FullIpDetails(
+                                ok = true,
+                                ip = ip,
+                                countryCode = cc,
+                                countryNameEn = cc,
+                                countryNameFa = spec.nameFa,
+                                flagEmoji = spec.flagEmoji,
+                                city = kv["colo"].orEmpty().ifBlank { "—" },
+                                source = "cloudflare-trace",
+                                viaProxy = useProxy
+                            )
+                        }
+                    }
+                }
+            } catch (_: Throwable) {}
+
+            return FullIpDetails(ok = false, viaProxy = useProxy, error = "عدم دریافت پاسخ از سرویس‌های استعلام IP")
+        } finally {
+            shutdownClient(client)
+        }
+    }
 
     private fun singleGet(
         client: OkHttpClient,

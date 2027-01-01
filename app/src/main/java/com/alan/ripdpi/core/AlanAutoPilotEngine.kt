@@ -369,7 +369,7 @@ class AlanAutoPilotEngine private constructor(context: Context) : AlanEngineCont
         startSelfHealingWatchdog()
         startMemoryLeakGuard()
         triggerInstantGeoLocationProbes(_profiles.value.filter { it.countryCode == "UN" }, allowMicroTunnelForCdn = false)
-        scope.launch { delay(250L); appendLog("[Alan-RIP-Dpi v2.9.0] Core Ready (${xrayCoreManager.getXrayVersion()})") }
+        scope.launch { delay(250L); appendLog("[Alan-RIP-Dpi v3.0.0] Core Ready (${xrayCoreManager.getXrayVersion()})") }
     }
 
     fun bindVpnPermissionRequester(requester: ((() -> Unit) -> Unit)?) {
@@ -2820,7 +2820,7 @@ class AlanAutoPilotEngine private constructor(context: Context) : AlanEngineCont
                                 ("VEC-00" in userSelectedSet || ("VEC-30" in userSelectedSet && "VEC-29" in userSelectedSet))
 
                             if (isInterleavedAbBench) {
-                                val benchOrder = listOf("VEC-00", "VEC-30", "VEC-29")
+                                val benchOrder = listOf("VEC-00", "VEC-31", "VEC-31B", "VEC-31H", "VEC-30", "VEC-29")
                                 val benchVecs = plan.sortedBy { v ->
                                     val idxOrd = benchOrder.indexOf(v.vectorId.uppercase(Locale.US))
                                     if (idxOrd >= 0) idxOrd else 100
@@ -2828,7 +2828,7 @@ class AlanAutoPilotEngine private constructor(context: Context) : AlanEngineCont
                                 val totalRounds = 20
                                 appendLog("[A/B-Bench] شروع تست یکی‌درمیون ($totalRounds راند) | ترتیب: ${benchVecs.joinToString(" -> ") { it.vectorId }} | هدف: ${prof.name} @ $activeEp:${prof.port}")
 
-                                val laneSpecs = benchVecs.map { prof to activeEp }
+                                val laneSpecs = benchVecs.map { v -> prof.copy(preferredVectorId = v.vectorId) to activeEp } // ALAN_V300:lane_vec_pin
                                 val multiSession = try {
                                     UriConfigCodec.compileMultiLaneProbeSession(laneSpecs, cfg)
                                 } catch (_: Throwable) {
@@ -3729,7 +3729,7 @@ class AlanAutoPilotEngine private constructor(context: Context) : AlanEngineCont
 
         val cfg = _settings.value
         val candidateBatches = shortlist.chunked(6)
-        val roundVecIds = listOf("VEC-30", "VEC-29", "VEC-27", "VEC-28", "VEC-24", "VEC-25", "VEC-26", "VEC-21", "VEC-17") // ALAN_V290_P2:hunt_vecs
+        val roundVecIds = listOf("VEC-31", "VEC-31B", "VEC-31H", "VEC-30", "VEC-29", "VEC-27", "VEC-28", "VEC-24", "VEC-25", "VEC-26", "VEC-21", "VEC-17") // ALAN_V290_P2:hunt_vecs
 
         for ((bIdx, batch) in candidateBatches.withIndex()) {
             if (!isGenValid(gen)) return

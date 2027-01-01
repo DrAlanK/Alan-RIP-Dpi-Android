@@ -969,8 +969,37 @@ object UriConfigCodec {
         val remoteHost = profile.host.ifBlank { spec.address }.trim()
         val remotePort = (if (profile.port > 0) profile.port else spec.port).coerceIn(1, 65535)
 
-        val useNativeXrayFragment = !settings.autoPilot && settings.fragmentEnabled &&
+        // ALAN_V300:dialerproxy_and_vec31_tls
+        val useNativeXrayFragment = (bridgePort < 0) && !settings.autoPilot && settings.fragmentEnabled &&
             spec.protocol.uppercase() !in setOf("SHADOWSOCKS", "SOCKS")
+
+        val resolvedVecId = when {
+            profile.preferredVectorId.isNotBlank() && !profile.preferredVectorId.equals("AUTO", ignoreCase = true) -> profile.preferredVectorId
+            settings.methodLocked || settings.engineMode.equals("manual", true) || settings.engineMode.equals("manual_lock", true) -> settings.manualVectorId
+            profile.cachedVectorId.isNotBlank() && !profile.cachedVectorId.equals("AUTO", ignoreCase = true) -> profile.cachedVectorId
+            else -> ""
+        }
+        val stripTlsForVec31 = (bridgePort > 0) &&
+            spec.security.equals("tls", ignoreCase = true) &&
+            Vec31Tls13Engine.isVec31VectorId(resolvedVecId)
+
+        if (stripTlsForVec31) {
+            val effSni = spec.sni.ifBlank { spec.hostHeader.ifBlank { spec.address } }
+            val rawAlpn = if (settings.alpnOverride.isNotBlank() && !settings.alpnOverride.equals("auto", true)) {
+                settings.alpnOverride
+            } else {
+                spec.alpn
+            }
+            val alpnList = rawAlpn.split(",").map { it.trim() }.filter { it.isNotEmpty() }.ifEmpty {
+                when (spec.network.lowercase(Locale.US)) {
+                    "ws", "httpupgrade" -> listOf("http/1.1")
+                    else -> listOf("h2", "http/1.1")
+                }
+            }
+            Vec31Tls13Engine.registerBridgeTarget(bridgePort, effSni, alpnList)
+        } else if (bridgePort > 0) {
+            Vec31Tls13Engine.unregisterBridgeTarget(bridgePort)
+        }
 
         val root = JSONObject()
         root.put(
@@ -1026,7 +1055,7 @@ object UriConfigCodec {
         root.put("inbounds", inbounds)
 
         val outbounds = JSONArray()
-        outbounds.put(buildProxyOutbound(spec, bridgePort, settings, useNativeXrayFragment))
+        outbounds.put(buildProxyOutbound(spec, bridgePort, settings, useNativeXrayFragment, stripTlsForVec31)) // ALAN_V300:pass_strip_tls
 
         if (useNativeXrayFragment) {
             outbounds.put(
@@ -1097,11 +1126,12 @@ object UriConfigCodec {
         )
     }
 
-    private fun buildProxyOutbound(
+    private fun buildProxyOutbound( // ALAN_V300:proxy_out_sig
         spec: FullParsedConfig,
         bridgePort: Int,
         settings: EngineSettings,
-        useNativeXrayFragment: Boolean
+        useNativeXrayFragment: Boolean,
+        stripTlsForVec31: Boolean = false
     ): JSONObject {
         val proto = spec.protocol.uppercase()
         val outbound = JSONObject()
@@ -1172,7 +1202,7 @@ object UriConfigCodec {
             }
         }
 
-        outbound.put("streamSettings", buildStreamSettings(spec, settings, useNativeXrayFragment))
+        outbound.put("streamSettings", buildStreamSettings(spec, settings, useNativeXrayFragment, stripTlsForVec31)) // ALAN_V300:forward_strip_tls
 
         if (settings.muxEnabled && proto !in setOf("SHADOWSOCKS", "SOCKS") && spec.flow.isBlank()) {
             outbound.put(
@@ -1187,10 +1217,11 @@ object UriConfigCodec {
         return outbound
     }
 
-    private fun buildStreamSettings(
+    private fun buildStreamSettings( // ALAN_V300:stream_strip_tls
         spec: FullParsedConfig,
         settings: EngineSettings,
-        useNativeXrayFragment: Boolean
+        useNativeXrayFragment: Boolean,
+        stripTlsForVec31: Boolean = false
     ): JSONObject {
         val stream = JSONObject()
         val net = spec.network.lowercase().ifBlank { "tcp" }
@@ -1301,7 +1332,7 @@ object UriConfigCodec {
             }
         }
 
-        when (spec.security.lowercase()) {
+        when (if (stripTlsForVec31) "none" else spec.security.lowercase()) { // ALAN_V300:sec_none_when_vec31
             "tls" -> {
                 stream.put("security", "tls")
                 val effectiveFp = sanitizeFingerprint(spec.fingerprint.ifBlank { settings.fingerprint }) // ALAN_PATCH_KIT_V281:sanitize_tls_fp
@@ -1507,8 +1538,8 @@ object UriConfigCodec {
         }
 
         // Wave 1 mixes 3 Zero-OOB framing/fragment vectors (VEC-17, VEC-11, VEC-23) + 3 OOB vectors (VEC-21, VEC-01, VEC-18)!
-        val wavePriorityIds = listOf( // ALAN_V290_P2:wave_prio
-            "VEC-30", // 2B Handshake-Header Tear (7B Rec1 + Dynamic SNI/KeyShare, No OOB)
+        val wavePriorityIds = listOf( // ALAN_V300:wave_prio_v31
+            "VEC-31", "VEC-31B", "VEC-31H", "VEC-30", // 2B Handshake-Header Tear (7B Rec1 + Dynamic SNI/KeyShare, No OOB)
             "VEC-29", // 5B TLS Header-Straddle + Dynamic 4-Record SNI Split (No OOB)
             "VEC-27", // Regional PMTU Guard (1180B) - Zero-OOB RFC 4-Record
             "VEC-28", // Anti-16KB Flow-Stall - Multi-Flight Asymmetric 0x17

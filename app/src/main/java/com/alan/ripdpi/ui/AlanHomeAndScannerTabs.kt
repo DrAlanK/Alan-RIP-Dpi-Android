@@ -1,6 +1,21 @@
 package com.alan.ripdpi.ui
 
 import com.alan.ripdpi.core.AlanDohEngine
+import com.alan.ripdpi.core.FullIpDetails // ALAN_V300:ui_imports
+import com.alan.ripdpi.core.TunnelStreamVerifier
+import com.alan.ripdpi.model.CountryPaletteRegistry
+import androidx.compose.foundation.Canvas
+import androidx.compose.material.icons.outlined.ContentCopy
+import androidx.compose.material.icons.outlined.Info
+import androidx.compose.material.icons.outlined.Layers
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.text.AnnotatedString
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
@@ -137,6 +152,8 @@ fun HomeTabScreen(
     var showLiveRouteModal by remember { mutableStateOf(false) }
     var showDirectDnsMethodSheet by remember { mutableStateOf(false) }
     var showHomeSubAutoPicker by remember { mutableStateOf(false) }
+    var showSelectedSubDetailsSheet by remember { mutableStateOf(false) } // ALAN_V300:home_dialogs_state
+    var showFullIpDetailsDialog by remember { mutableStateOf(false) }
 
     val isPureAutoMode = settings.autoPilot || telemetry.activeProfileUid == "__SMART_AUTO__"
     val preferredAutoCode = settings.preferredAutoCountry.uppercase(Locale.US)
@@ -574,135 +591,230 @@ fun HomeTabScreen(
                         }
                     }
                 } else {
-                    // VPN MODE: Server Location + Profile & Method (synced with new dual DNS/DPI architecture)
+                    // ALAN_V300:sub_and_flag_bento
+                    val selectedUserSubKey = settings.preferredAutoUserGroup.trim().ifBlank { "ALL" }
+                    val subScopedProfiles = remember(profiles, selectedUserSubKey) {
+                        profiles.mapIndexedNotNull { idx, pr ->
+                            val normGrp = pr.groupName.trim().let {
+                                if (it.isEmpty() || it.equals("Manual", true) || it.equals("Default", true)) "دستی" else it
+                            }
+                            if (selectedUserSubKey.equals("ALL", true) || normGrp.equals(selectedUserSubKey, true)) {
+                                idx to pr
+                            } else null
+                        }
+                    }
+                    val subDisplayProfile = remember(activeProfile, subScopedProfiles, isPureAutoMode) {
+                        when {
+                            isPureAutoMode -> null
+                            activeProfile != null && subScopedProfiles.any { it.second.uid == activeProfile.uid } -> activeProfile
+                            else -> subScopedProfiles.minByOrNull { if (it.second.pingMs > 0) it.second.pingMs else Int.MAX_VALUE }?.second
+                        }
+                    }
+                    val resolvedFlagSpec = remember(telemetry.countryCode, subDisplayProfile?.countryCode, selectedAutoLocation.countryCode) {
+                        val code = when {
+                            telemetry.isConnected && telemetry.countryCode.isNotBlank() && telemetry.countryCode != "UN" -> telemetry.countryCode
+                            !isPureAutoMode && subDisplayProfile != null && subDisplayProfile.countryCode != "UN" -> subDisplayProfile.countryCode
+                            else -> selectedAutoLocation.countryCode
+                        }
+                        CountryPaletteRegistry.resolveByCode(code)
+                    }
+                    val liveFlagStripes = remember(telemetry.isConnected, telemetry.flagStripeColors, resolvedFlagSpec) {
+                        if (telemetry.isConnected && telemetry.flagStripeColors.isNotEmpty()) telemetry.flagStripeColors
+                        else resolvedFlagSpec.stripeColors
+                    }
+                    val rightBoxTitle = when {
+                        telemetry.isConnected -> "${telemetry.flagEmoji.ifBlank { resolvedFlagSpec.flagEmoji }} ${telemetry.countryName.ifBlank { resolvedFlagSpec.nameFa }}"
+                        isPureAutoMode -> selectedAutoLocation.countryNameFa
+                        subDisplayProfile != null -> "${subDisplayProfile.flagEmoji} ${subDisplayProfile.countryName.ifBlank { subDisplayProfile.name }}"
+                        else -> "سروری یافت نشد"
+                    }
+                    val rightBoxProtoLine = when {
+                        telemetry.isConnected -> {
+                            val protoStr = telemetry.activeProtocol.ifBlank { subDisplayProfile?.protocol ?: "VLESS" }.uppercase(Locale.US)
+                            val ipPart = if (telemetry.egressIp.isNotBlank() && telemetry.egressIp != "—") " • ${telemetry.egressIp}" else ""
+                            "$protoStr • $activeVecLabel$ipPart"
+                        }
+                        isPureAutoMode -> "${settings.preferredAutoTransport.ifBlank { "ALL" }} • ${selectedAutoLocation.serverCount} سرور عمومی"
+                        subDisplayProfile != null -> {
+                            val vecTag = subDisplayProfile.cachedVectorId.ifBlank { activeVecLabel }
+                            "${subDisplayProfile.protocol.uppercase(Locale.US)} • $vecTag • ${subDisplayProfile.host}"
+                        }
+                        else -> "برای انتخاب کانفیگ لمس کنید"
+                    }
+                    val leftSubTitle = when {
+                        isPureAutoMode -> "مخزن عمومی (ابری)"
+                        selectedUserSubKey.equals("ALL", true) -> "همه اشتراک‌ها"
+                        else -> selectedUserSubKey
+                    }
+                    val leftSubSubtitle = when {
+                        isPureAutoMode -> "${selectedAutoLocation.serverCount} سرور • $activeVecLabel"
+                        else -> "${subScopedProfiles.size} کانفیگ • ${subDisplayProfile?.name?.take(15) ?: "آماده"}"
+                    }
+
                     Row(
                         horizontalArrangement = Arrangement.spacedBy(10.dp),
                         modifier = Modifier.fillMaxWidth()
                     ) {
-                        Column(
-                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                        // RIGHT CARD (in RTL): Sub-Aware Location, Protocol & Half-Vivid/Half-Shadow Flag + Full IP Info Button
+                        Box(
                             modifier = Modifier
-                                .weight(1f)
-                                .alanGlassCard(cornerRadius = 20.dp)
-                                .clickable { showAutoLocationSheet = true }
-                                .padding(horizontal = 13.dp, vertical = if (compact) 9.dp else 11.dp)
-                        ) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                modifier = Modifier.fillMaxWidth()
-                            ) {
-                                Text("موقعیت سرور", color = p.textMuted, fontSize = 10.5.sp, fontWeight = FontWeight.SemiBold)
-                                Box(
-                                    contentAlignment = Alignment.Center,
-                                    modifier = Modifier
-                                        .size(28.dp)
-                                        .alanNeuInset(cornerRadius = 8.dp)
-                                ) {
-                                    Icon(Icons.Outlined.Public, null, tint = p.emerald, modifier = Modifier.size(15.dp))
-                                }
-                            }
-                            Text(
-                                text = locationTitleText,
-                                color = p.textPrimary,
-                                fontWeight = FontWeight.ExtraBold,
-                                fontSize = 12.5.sp,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                            LtrContent {
-                                Text(
-                                    text = locationSubText,
-                                    color = p.textSecondary,
-                                    fontSize = 9.5.sp,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
+                                .weight(1.06f)
+                                .clip(RoundedCornerShape(20.dp))
+                                .alanGlassCard(
+                                    highlighted = telemetry.isConnected,
+                                    cornerRadius = 20.dp,
+                                    accentBorderColor = if (telemetry.isConnected) p.emerald else p.accentGold
                                 )
-                            }
-                        }
-
-                        Column(
-                            verticalArrangement = Arrangement.spacedBy(6.dp),
-                            modifier = Modifier
-                                .weight(1f)
-                                .alanGlassCard(cornerRadius = 20.dp)
-                                .clickable { showManualServerPicker = true }
-                                .padding(horizontal = 13.dp, vertical = if (compact) 9.dp else 11.dp)
+                                .clickable {
+                                    if (isPureAutoMode) showAutoLocationSheet = true
+                                    else showSelectedSubDetailsSheet = true
+                                }
                         ) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                modifier = Modifier.fillMaxWidth()
-                            ) {
-                                Text("پروفایل و متد", color = p.textMuted, fontSize = 10.5.sp, fontWeight = FontWeight.SemiBold)
-                                Box(
-                                    contentAlignment = Alignment.Center,
-                                    modifier = Modifier
-                                        .height(24.dp)
-                                        .alanNeuInset(cornerRadius = 7.dp, accented = settings.applyDpiOnUserAuto)
-                                        .clickable { onToggleApplyDpiOnUserAuto(!settings.applyDpiOnUserAuto) }
-                                        .padding(horizontal = 6.dp)
-                                ) {
-                                    Text(
-                                        text = if (settings.applyDpiOnUserAuto) "ضد DPI فعال" else "خالص v2ray",
-                                        color = if (settings.applyDpiOnUserAuto) p.accentGold else p.textSecondary,
-                                        fontWeight = FontWeight.ExtraBold,
-                                        fontSize = 8.5.sp
+                            // Half-vivid / half-shadow exit-country flag layer when connected
+                            if (telemetry.isConnected) {
+                                Canvas(modifier = Modifier.matchParentSize()) {
+                                    val stripes = if (liveFlagStripes.isNotEmpty()) liveFlagStripes else listOf(0xFF10B981L, 0xFF3B82F6L, 0xFF1E3A8AL)
+                                    val stripeH = size.height / stripes.size.toFloat()
+                                    stripes.forEachIndexed { idx, argb ->
+                                        drawRect(
+                                            color = Color(argb).copy(alpha = 0.46f),
+                                            topLeft = Offset(0f, idx * stripeH),
+                                            size = Size(size.width, stripeH + 1f)
+                                        )
+                                    }
+                                    // Vivid flag on left half -> smooth shaded surface scrim on right half (RTL text side)
+                                    drawRect(
+                                        brush = Brush.horizontalGradient(
+                                            0.00f to Color.Transparent,
+                                            0.38f to p.surfaceBg.copy(alpha = 0.22f),
+                                            0.62f to p.surfaceBg.copy(alpha = 0.78f),
+                                            1.00f to p.surfaceBg.copy(alpha = 0.94f)
+                                        )
                                     )
                                 }
                             }
-                            LtrContent {
-                                Text(
-                                    text = connectionTitleText,
-                                    color = p.textPrimary,
-                                    fontWeight = FontWeight.ExtraBold,
-                                    fontSize = 12.sp,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                            }
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                modifier = Modifier.fillMaxWidth()
+
+                            Column(
+                                verticalArrangement = Arrangement.spacedBy(6.dp),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 12.dp, vertical = if (compact) 9.dp else 11.dp)
                             ) {
-                                LtrContent {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
                                     Text(
-                                        text = "${activeProfile?.protocol?.uppercase(Locale.US) ?: "VLESS"} • $activeVecLabel",
-                                        color = p.emerald,
-                                        fontWeight = FontWeight.Bold,
-                                        fontSize = 9.2.sp,
+                                        text = if (isPureAutoMode) "موقعیت و پروتکل" else "سرورِ ساب انتخابی",
+                                        color = p.textMuted,
+                                        fontSize = 10.sp,
+                                        fontWeight = FontWeight.SemiBold,
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis,
-                                        modifier = Modifier.weight(1f, fill = false)
+                                        modifier = Modifier.weight(1f)
                                     )
+                                    Box(
+                                        contentAlignment = Alignment.Center,
+                                        modifier = Modifier
+                                            .height(24.dp)
+                                            .alanNeuInset(cornerRadius = 8.dp, accented = telemetry.isConnected)
+                                            .clickable { showFullIpDetailsDialog = true }
+                                            .padding(horizontal = 6.dp)
+                                    ) {
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(3.dp)
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Outlined.Info,
+                                                contentDescription = "اطلاعات کامل IP",
+                                                tint = if (telemetry.isConnected) p.emerald else p.accentGold,
+                                                modifier = Modifier.size(12.dp)
+                                            )
+                                            Text(
+                                                text = "اطلاعات IP",
+                                                color = if (telemetry.isConnected) p.emerald else p.accentGold,
+                                                fontWeight = FontWeight.ExtraBold,
+                                                fontSize = 8.5.sp
+                                            )
+                                        }
+                                    }
                                 }
-                                val subBadgeLabel = if (settings.preferredAutoUserGroup.equals("ALL", true) || settings.preferredAutoUserGroup.isBlank()) {
-                                    "ساب: همه"
-                                } else {
-                                    "ساب: ${settings.preferredAutoUserGroup}"
-                                }
-                                Box(
-                                    contentAlignment = Alignment.Center,
-                                    modifier = Modifier
-                                        .padding(start = 4.dp)
-                                        .alanNeuInset(
-                                            cornerRadius = 6.dp,
-                                            accented = !settings.preferredAutoUserGroup.equals("ALL", true) && settings.preferredAutoUserGroup.isNotBlank()
-                                        )
-                                        .clickable { showHomeSubAutoPicker = true }
-                                        .padding(horizontal = 5.dp, vertical = 2.dp)
-                                ) {
+                                Text(
+                                    text = rightBoxTitle,
+                                    color = p.textPrimary,
+                                    fontWeight = FontWeight.ExtraBold,
+                                    fontSize = 12.3.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                LtrContent {
                                     Text(
-                                        text = subBadgeLabel,
-                                        color = if (!settings.preferredAutoUserGroup.equals("ALL", true) && settings.preferredAutoUserGroup.isNotBlank()) p.accentGold else p.textSecondary,
-                                        fontWeight = FontWeight.Bold,
-                                        fontSize = 8.2.sp,
+                                        text = rightBoxProtoLine,
+                                        color = if (telemetry.isConnected) p.emerald else p.textSecondary,
+                                        fontWeight = if (telemetry.isConnected) FontWeight.Bold else FontWeight.Medium,
+                                        fontSize = 9.2.sp,
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis
                                     )
                                 }
                             }
+                        }
+
+                        // LEFT CARD (in RTL): Dedicated Subscription (Sub) Selector Card
+                        Column(
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                            modifier = Modifier
+                                .weight(0.94f)
+                                .alanGlassCard(cornerRadius = 20.dp)
+                                .clickable { showHomeSubAutoPicker = true }
+                                .padding(horizontal = 12.dp, vertical = if (compact) 9.dp else 11.dp)
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(3.dp)
+                                ) {
+                                    Icon(Icons.Outlined.Layers, null, tint = p.accentGold, modifier = Modifier.size(13.dp))
+                                    Text("اشتراک (ساب)", color = p.textMuted, fontSize = 10.sp, fontWeight = FontWeight.SemiBold)
+                                }
+                                Box(
+                                    contentAlignment = Alignment.Center,
+                                    modifier = Modifier
+                                        .height(23.dp)
+                                        .alanNeuInset(cornerRadius = 7.dp, accented = settings.applyDpiOnUserAuto)
+                                        .clickable { onToggleApplyDpiOnUserAuto(!settings.applyDpiOnUserAuto) }
+                                        .padding(horizontal = 5.dp)
+                                ) {
+                                    Text(
+                                        text = if (settings.applyDpiOnUserAuto) "ضد DPI" else "خالص",
+                                        color = if (settings.applyDpiOnUserAuto) p.accentGold else p.textSecondary,
+                                        fontWeight = FontWeight.ExtraBold,
+                                        fontSize = 8.4.sp
+                                    )
+                                }
+                            }
+                            Text(
+                                text = leftSubTitle,
+                                color = if (isPureAutoMode) p.emerald else p.textPrimary,
+                                fontWeight = FontWeight.ExtraBold,
+                                fontSize = 12.2.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Text(
+                                text = leftSubSubtitle,
+                                color = p.textSecondary,
+                                fontWeight = FontWeight.SemiBold,
+                                fontSize = 9.2.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
                         }
                     }
                 }
@@ -876,22 +988,72 @@ fun HomeTabScreen(
         )
     }
 
-    if (showHomeSubAutoPicker) {
+    if (showHomeSubAutoPicker) { // ALAN_V300:sub_dialog_and_ip_modal
         HomeSubAutoPickerDialog(
             profiles = profiles,
             subscriptions = subscriptions,
-            selectedGroup = settings.preferredAutoUserGroup.ifBlank { "ALL" },
+            selectedGroup = if (isPureAutoMode) "__CLOUD_REPO__" else settings.preferredAutoUserGroup.ifBlank { "ALL" },
+            cloudServerCount = selectedAutoLocation.serverCount,
             applyDpi = settings.applyDpiOnUserAuto,
             onDismiss = { showHomeSubAutoPicker = false },
+            onSelectCloudRepo = { connectNow ->
+                showHomeSubAutoPicker = false
+                onActivateAutoMode(connectNow)
+            },
             onSelectGroupOnly = { grp ->
                 onSetPreferredAutoUserGroup(grp)
+                val firstInGrp = profiles.indexOfFirst { pr ->
+                    val g = pr.groupName.trim().let { if (it.isEmpty() || it.equals("Manual", true) || it.equals("Default", true)) "دستی" else it }
+                    grp.equals("ALL", true) || g.equals(grp, true)
+                }
+                if (firstInGrp >= 0) onSelectProfile(firstInGrp)
                 showHomeSubAutoPicker = false
             },
             onConnectAutoInGroup = { grp ->
                 onSetPreferredAutoUserGroup(grp)
                 showHomeSubAutoPicker = false
                 onConnectBestUserConfigInGroup(settings.applyDpiOnUserAuto, grp)
+            },
+            onOpenManualConfigs = {
+                showHomeSubAutoPicker = false
+                showManualServerPicker = true
             }
+        )
+    }
+
+    if (showSelectedSubDetailsSheet) {
+        SelectedSubLocationAndConfigSheet(
+            subTitle = settings.preferredAutoUserGroup.trim().ifBlank { "ALL" },
+            profiles = profiles,
+            activeIdx = activeIdx,
+            applyDpi = settings.applyDpiOnUserAuto,
+            onDismiss = { showSelectedSubDetailsSheet = false },
+            onOpenIpDetails = {
+                showSelectedSubDetailsSheet = false
+                showFullIpDetailsDialog = true
+            },
+            onSelectProfile = { idx ->
+                showSelectedSubDetailsSheet = false
+                onSelectProfile(idx)
+            },
+            onConnectBestInSub = {
+                val grp = settings.preferredAutoUserGroup.trim().ifBlank { "ALL" }
+                showSelectedSubDetailsSheet = false
+                onConnectBestUserConfigInGroup(settings.applyDpiOnUserAuto, grp)
+            },
+            onSwitchSub = {
+                showSelectedSubDetailsSheet = false
+                showHomeSubAutoPicker = true
+            }
+        )
+    }
+
+    if (showFullIpDetailsDialog) {
+        FullIpDetailsDialog(
+            telemetry = telemetry,
+            settings = settings,
+            activeSubLabel = if (isPureAutoMode) "مخزن عمومی (ابری)" else settings.preferredAutoUserGroup.ifBlank { "همه اشتراک‌ها" },
+            onDismiss = { showFullIpDetailsDialog = false }
         )
     }
 }
@@ -2452,8 +2614,8 @@ fun ScannerTabScreen(
                                 .height(36.dp)
                                 .alanGlassCard(cornerRadius = 11.dp)
                                 .clickable {
-                                    selectedVectorIds.clear()
-                                    selectedVectorIds.addAll(listOf("VEC-27", "VEC-28", "VEC-24", "VEC-25", "VEC-26"))
+                                    selectedVectorIds.clear() // ALAN_V300:lab_new_preset
+                                    selectedVectorIds.addAll(listOf("VEC-31", "VEC-31B", "VEC-31H", "VEC-30", "VEC-29"))
                                 }
                         ) {
                             Text("۵ متد جدید", color = p.emerald, fontWeight = FontWeight.ExtraBold, fontSize = 10.5.sp)
@@ -2482,7 +2644,7 @@ fun ScannerTabScreen(
                     ) {
                         vectors.forEach { vSpec ->
                             val picked = vSpec.id in selectedVectorIds
-                            val isNew = vSpec.id in setOf("VEC-24", "VEC-25", "VEC-26", "VEC-27", "VEC-28")
+                            val isNew = vSpec.id in setOf("VEC-31", "VEC-31B", "VEC-31H", "VEC-30", "VEC-29") // ALAN_V300:new_badge
                             Row(
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -2967,14 +3129,17 @@ private fun DirectDnsMethodPickerDialog(
 }
 
 @Composable
-private fun HomeSubAutoPickerDialog(
+private fun HomeSubAutoPickerDialog( // ALAN_V300:upgraded_sub_picker
     profiles: List<ProfileItem>,
     subscriptions: List<SubscriptionItem>,
     selectedGroup: String,
+    cloudServerCount: Int = 12,
     applyDpi: Boolean,
     onDismiss: () -> Unit,
+    onSelectCloudRepo: (connectNow: Boolean) -> Unit = {},
     onSelectGroupOnly: (String) -> Unit,
-    onConnectAutoInGroup: (String) -> Unit
+    onConnectAutoInGroup: (String) -> Unit,
+    onOpenManualConfigs: () -> Unit = {}
 ) {
     val p = LocalAlanPalette.current
     val groupCounts = remember(profiles, subscriptions) {
@@ -3016,6 +3181,75 @@ private fun HomeSubAutoPickerDialog(
                     .fillMaxWidth()
                     .verticalScroll(rememberScrollState())
             ) {
+                // Cloud Public Sub Option at top
+                val isCloudSel = selectedGroup == "__CLOUD_REPO__"
+                Column(
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .then(
+                            if (isCloudSel) Modifier.alanLiquidGlass(highlighted = true, cornerRadius = 13.dp, accentBorderColor = p.emerald)
+                            else Modifier.alanGlassCard(cornerRadius = 13.dp)
+                        )
+                        .clickable { onSelectCloudRepo(false) }
+                        .padding(horizontal = 11.dp, vertical = 9.dp)
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(
+                            text = "مخزن عمومی ابری (Alan Cloud Sub)",
+                            color = if (isCloudSel) p.emerald else p.textPrimary,
+                            fontWeight = FontWeight.ExtraBold,
+                            fontSize = 12.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f)
+                        )
+                        Text(
+                            text = "$cloudServerCount سرور",
+                            color = p.emerald,
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(7.dp), modifier = Modifier.fillMaxWidth()) {
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(32.dp)
+                                .alanNeuInset(cornerRadius = 9.dp, accented = isCloudSel)
+                                .clickable { onSelectCloudRepo(false) }
+                        ) {
+                            Text(
+                                text = if (isCloudSel) "ساب فعال" else "انتخاب مخزن عمومی",
+                                color = if (isCloudSel) p.emerald else p.textPrimary,
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 10.2.sp
+                            )
+                        }
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier
+                                .weight(1.25f)
+                                .height(32.dp)
+                                .clip(RoundedCornerShape(9.dp))
+                                .background(p.emerald)
+                                .clickable { onSelectCloudRepo(true) }
+                        ) {
+                            Text(
+                                text = "اتصال هوشمند ابری",
+                                color = Color.White,
+                                fontWeight = FontWeight.ExtraBold,
+                                fontSize = 10.2.sp
+                            )
+                        }
+                    }
+                }
+
                 val allOptions = listOf("ALL" to profiles.size) + groupCounts
                 allOptions.forEach { (grpKey, cnt) ->
                     val isSel = selectedGroup.equals(grpKey, ignoreCase = true) ||
@@ -3090,11 +3324,459 @@ private fun HomeSubAutoPickerDialog(
                 }
             }
         },
+        dismissButton = {
+            TextButton(onClick = onOpenManualConfigs) {
+                Text("انتخاب تک کانفیگ", color = p.emerald, fontWeight = FontWeight.Bold)
+            }
+        },
         confirmButton = {
             TextButton(onClick = onDismiss) {
                 Text("بستن", color = p.accentGold, fontWeight = FontWeight.Bold)
             }
         }
     )
+}
+
+// ALAN_V300:sub_location_and_full_ip_dialogs
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun SelectedSubLocationAndConfigSheet(
+    subTitle: String,
+    profiles: List<ProfileItem>,
+    activeIdx: Int,
+    applyDpi: Boolean,
+    onDismiss: () -> Unit,
+    onOpenIpDetails: () -> Unit,
+    onSelectProfile: (Int) -> Unit,
+    onConnectBestInSub: () -> Unit,
+    onSwitchSub: () -> Unit
+) {
+    val p = LocalAlanPalette.current
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    var countryFilter by remember { mutableStateOf("ALL") }
+    var protoFilter by remember { mutableStateOf("ALL") }
+
+    val subProfiles = remember(profiles, subTitle) {
+        profiles.mapIndexedNotNull { idx, pr ->
+            val g = pr.groupName.trim().let { if (it.isEmpty() || it.equals("Manual", true) || it.equals("Default", true)) "دستی" else it }
+            if (subTitle.equals("ALL", true) || g.equals(subTitle, true)) idx to pr else null
+        }
+    }
+    val countries = remember(subProfiles) {
+        subProfiles.map { it.second.countryCode to "${it.second.flagEmoji} ${it.second.countryName}" }
+            .distinctBy { it.first }
+    }
+    val protos = remember(subProfiles) {
+        subProfiles.map { it.second.protocol.uppercase(Locale.US) }.distinct()
+    }
+    val filtered = remember(subProfiles, countryFilter, protoFilter) {
+        subProfiles.filter { (_, pr) ->
+            val cOk = countryFilter == "ALL" || pr.countryCode.equals(countryFilter, true)
+            val pOk = protoFilter == "ALL" || pr.protocol.equals(protoFilter, true)
+            cOk && pOk
+        }
+    }
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+        containerColor = p.surfaceBg,
+        contentColor = p.textPrimary,
+        shape = RoundedCornerShape(topStart = 26.dp, topEnd = 26.dp)
+    ) {
+        CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
+            Column(
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 6.dp)
+                    .padding(bottom = 18.dp)
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = if (subTitle.equals("ALL", true)) "سرورها و پروتکل‌های همه اشتراک‌ها" else "موقعیت و پروتکل ساب: $subTitle",
+                            color = p.textPrimary,
+                            fontWeight = FontWeight.ExtraBold,
+                            fontSize = 13.5.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Text(
+                            text = "${subProfiles.size} کانفیگ در ${countries.size} کشور • ${protos.joinToString(" / ").ifBlank { "—" }}",
+                            color = p.textMuted,
+                            fontSize = 10.sp
+                        )
+                    }
+                    AlanNeuIconButton(Icons.Outlined.Close, p.textSecondary, 32.dp, onClick = onDismiss)
+                }
+
+                Row(horizontalArrangement = Arrangement.spacedBy(7.dp), modifier = Modifier.fillMaxWidth()) {
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(36.dp)
+                            .alanLiquidGlass(highlighted = true, cornerRadius = 11.dp, accentBorderColor = p.emerald)
+                            .clickable { onConnectBestInSub() }
+                    ) {
+                        Text(
+                            text = if (applyDpi) "بهترینِ این ساب + DPI" else "بهترینِ این ساب",
+                            color = p.emerald,
+                            fontWeight = FontWeight.ExtraBold,
+                            fontSize = 10.2.sp
+                        )
+                    }
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier
+                            .weight(0.85f)
+                            .height(36.dp)
+                            .alanGlassCard(cornerRadius = 11.dp)
+                            .clickable { onOpenIpDetails() }
+                    ) {
+                        Text("اطلاعات کامل IP", color = p.accentGold, fontWeight = FontWeight.Bold, fontSize = 10.2.sp)
+                    }
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier
+                            .weight(0.75f)
+                            .height(36.dp)
+                            .alanNeuInset(cornerRadius = 11.dp)
+                            .clickable { onSwitchSub() }
+                    ) {
+                        Text("تغییر ساب", color = p.textPrimary, fontWeight = FontWeight.Bold, fontSize = 10.2.sp)
+                    }
+                }
+
+                if (countries.size > 1) {
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState())
+                    ) {
+                        (listOf("ALL" to "همه کشورها") + countries).forEach { (cc, lbl) ->
+                            val sel = countryFilter == cc
+                            Box(
+                                contentAlignment = Alignment.Center,
+                                modifier = Modifier
+                                    .height(30.dp)
+                                    .then(if (sel) Modifier.alanLiquidGlass(highlighted = true, cornerRadius = 9.dp) else Modifier.alanNeuInset(cornerRadius = 9.dp))
+                                    .clickable { countryFilter = cc }
+                                    .padding(horizontal = 10.dp)
+                            ) {
+                                Text(lbl, color = if (sel) p.accentGold else p.textSecondary, fontWeight = FontWeight.Bold, fontSize = 10.sp)
+                            }
+                        }
+                    }
+                }
+
+                if (protos.size > 1) {
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState())
+                    ) {
+                        (listOf("ALL") + protos).forEach { pr ->
+                            val sel = protoFilter == pr
+                            Box(
+                                contentAlignment = Alignment.Center,
+                                modifier = Modifier
+                                    .height(28.dp)
+                                    .then(if (sel) Modifier.alanLiquidGlass(highlighted = true, cornerRadius = 8.dp, accentBorderColor = p.emerald) else Modifier.alanNeuInset(cornerRadius = 8.dp))
+                                    .clickable { protoFilter = pr }
+                                    .padding(horizontal = 9.dp)
+                            ) {
+                                Text(
+                                    text = if (pr == "ALL") "همه پروتکل‌ها" else pr,
+                                    color = if (sel) p.emerald else p.textSecondary,
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 9.8.sp
+                                )
+                            }
+                        }
+                    }
+                }
+
+                Column(
+                    verticalArrangement = Arrangement.spacedBy(7.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 290.dp)
+                        .verticalScroll(rememberScrollState())
+                ) {
+                    if (filtered.isEmpty()) {
+                        Text("کانفیگی در این اشتراک پیدا نشد.", color = p.textMuted, fontSize = 11.sp, modifier = Modifier.padding(14.dp))
+                    } else {
+                        filtered.forEach { (origIdx, item) ->
+                            val isSel = origIdx == activeIdx
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .then(if (isSel) Modifier.alanNeuInset(cornerRadius = 13.dp, accented = true) else Modifier.alanGlassCard(cornerRadius = 13.dp))
+                                    .clickable { onSelectProfile(origIdx) }
+                                    .padding(horizontal = 12.dp, vertical = 9.dp)
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = "${item.flagEmoji} ${item.name}",
+                                        color = if (isSel) p.accentGold else p.textPrimary,
+                                        fontWeight = FontWeight.Bold,
+                                        fontSize = 11.8.sp,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    LtrContent {
+                                        Text(
+                                            text = "${item.protocol} • ${item.cachedVectorId.ifBlank { item.preferredVectorId }} • ${item.host}:${item.port}",
+                                            color = p.textMuted,
+                                            fontSize = 9.6.sp,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                }
+                                Spacer(Modifier.width(8.dp))
+                                LtrContent {
+                                    Text(
+                                        text = if (item.pingMs > 0) "${item.pingMs}ms" else item.countryCode,
+                                        color = if (item.pingMs in 1..350) p.emerald else p.accentGold,
+                                        fontWeight = FontWeight.ExtraBold,
+                                        fontSize = 10.5.sp
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun FullIpDetailsDialog(
+    telemetry: TelemetrySnapshot,
+    settings: EngineSettings,
+    activeSubLabel: String,
+    onDismiss: () -> Unit
+) {
+    val p = LocalAlanPalette.current
+    val scope = rememberCoroutineScope()
+    val clipboard = LocalClipboardManager.current
+    var loading by remember { mutableStateOf(true) }
+    var details by remember { mutableStateOf(FullIpDetails()) }
+    var copiedIp by remember { mutableStateOf(false) }
+
+    fun triggerFetch() {
+        loading = true
+        copiedIp = false
+        scope.launch {
+            val res = withContext(Dispatchers.IO) {
+                TunnelStreamVerifier.fetchFullIpDetails(
+                    httpPort = settings.httpPort,
+                    useProxy = telemetry.isConnected
+                )
+            }
+            details = res
+            loading = false
+        }
+    }
+
+    LaunchedEffect(Unit) { triggerFetch() }
+
+    val displayCode = when {
+        details.ok && details.countryCode != "UN" -> details.countryCode
+        telemetry.countryCode.isNotBlank() && telemetry.countryCode != "UN" -> telemetry.countryCode
+        else -> "UN"
+    }
+    val flagSpec = remember(displayCode) { CountryPaletteRegistry.resolveByCode(displayCode) }
+    val shownIp = if (details.ok && details.ip != "—") details.ip else telemetry.egressIp
+
+    Dialog(onDismissRequest = onDismiss) {
+        CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
+            Surface(
+                shape = RoundedCornerShape(24.dp),
+                color = p.surfaceBg,
+                shadowElevation = 16.dp,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                    modifier = Modifier.padding(16.dp)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(16.dp))
+                            .alanGlassCard(highlighted = telemetry.isConnected, cornerRadius = 16.dp)
+                    ) {
+                        Canvas(modifier = Modifier.matchParentSize()) {
+                            val stripes = flagSpec.stripeColors
+                            val sh = size.height / stripes.size.toFloat()
+                            stripes.forEachIndexed { idx, argb ->
+                                drawRect(
+                                    color = Color(argb).copy(alpha = 0.48f),
+                                    topLeft = Offset(0f, idx * sh),
+                                    size = Size(size.width, sh + 1f)
+                                )
+                            }
+                            drawRect(
+                                brush = Brush.horizontalGradient(
+                                    0.00f to Color.Transparent,
+                                    0.40f to p.surfaceBg.copy(alpha = 0.28f),
+                                    0.65f to p.surfaceBg.copy(alpha = 0.80f),
+                                    1.00f to p.surfaceBg.copy(alpha = 0.95f)
+                                )
+                            )
+                        }
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 13.dp, vertical = 12.dp)
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "${flagSpec.flagEmoji}  ${if (details.ok) details.countryNameFa else telemetry.countryName}",
+                                    color = p.textPrimary,
+                                    fontWeight = FontWeight.ExtraBold,
+                                    fontSize = 15.sp
+                                )
+                                Text(
+                                    text = if (telemetry.isConnected) "خروجی تونل فعال (${flagSpec.code})" else "آی‌پی مستقیم اینترنت فعلی (${flagSpec.code})",
+                                    color = if (telemetry.isConnected) p.emerald else p.accentGold,
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 10.2.sp
+                                )
+                            }
+                            AlanNeuIconButton(Icons.Outlined.Close, p.textSecondary, 32.dp, onClick = onDismiss)
+                        }
+                    }
+
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .alanNeuInset(cornerRadius = 13.dp, accented = true)
+                            .clickable {
+                                if (shownIp.isNotBlank() && shownIp != "—") {
+                                    clipboard.setText(AnnotatedString(shownIp))
+                                    copiedIp = true
+                                }
+                            }
+                            .padding(horizontal = 12.dp, vertical = 10.dp)
+                    ) {
+                        Column {
+                            Text("آدرس IP عمومی", color = p.textMuted, fontSize = 9.8.sp)
+                            LtrContent {
+                                Text(
+                                    text = if (loading) "در حال استعلام زنده..." else shownIp,
+                                    color = p.emerald,
+                                    fontWeight = FontWeight.ExtraBold,
+                                    fontSize = 14.sp
+                                )
+                            }
+                        }
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            modifier = Modifier
+                                .alanGlassCard(cornerRadius = 8.dp)
+                                .padding(horizontal = 8.dp, vertical = 5.dp)
+                        ) {
+                            Icon(Icons.Outlined.ContentCopy, null, tint = p.accentGold, modifier = Modifier.size(13.dp))
+                            Text(
+                                text = if (copiedIp) "کپی شد ✓" else "کپی",
+                                color = if (copiedIp) p.emerald else p.accentGold,
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 10.sp
+                            )
+                        }
+                    }
+
+                    val rows = listOf(
+                        "کشور (لاتین)" to if (loading) "..." else "${details.countryNameEn} (${details.countryCode})",
+                        "شهر و استان" to if (loading) "..." else "${details.city} • ${details.region}",
+                        "سرویس‌دهنده (ISP)" to if (loading) "..." else details.isp,
+                        "سازمان / ASN" to if (loading) "..." else "${details.asn} • ${details.org}",
+                        "منطقه زمانی" to if (loading) "..." else details.timezone,
+                        "مختصات" to if (loading) "..." else details.coordinates,
+                        "اشتراک فعال (ساب)" to activeSubLabel,
+                        "پروتکل و متد" to "${telemetry.activeProtocol} • ${telemetry.activeVectorId}",
+                        "پینگ و آپتایم" to "${if (telemetry.pingMs > 0) "${telemetry.pingMs}ms" else "—"} • ${telemetry.uptimeLabel}",
+                        "منبع استعلام" to if (loading) "..." else details.source
+                    )
+
+                    Column(
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(max = 260.dp)
+                            .verticalScroll(rememberScrollState())
+                    ) {
+                        if (!loading && !details.ok && details.error.isNotBlank()) {
+                            Text(details.error, color = p.danger, fontSize = 10.5.sp, fontWeight = FontWeight.Bold)
+                        }
+                        rows.forEach { (k, v) ->
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .alanGlassCard(cornerRadius = 11.dp)
+                                    .padding(horizontal = 11.dp, vertical = 7.dp)
+                            ) {
+                                Text(k, color = p.textMuted, fontSize = 10.sp, fontWeight = FontWeight.SemiBold)
+                                Spacer(Modifier.width(8.dp))
+                                LtrContent {
+                                    Text(
+                                        text = v,
+                                        color = p.textPrimary,
+                                        fontWeight = FontWeight.Bold,
+                                        fontSize = 10.5.sp,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(40.dp)
+                                .alanGlassCard(cornerRadius = 12.dp)
+                                .clickable { triggerFetch() }
+                        ) {
+                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                                Icon(Icons.Outlined.Refresh, null, tint = p.emerald, modifier = Modifier.size(15.dp))
+                                Text("بروزرسانی", color = p.emerald, fontWeight = FontWeight.ExtraBold, fontSize = 11.5.sp)
+                            }
+                        }
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(40.dp)
+                                .alanLiquidGlass(highlighted = true, cornerRadius = 12.dp)
+                                .clickable { onDismiss() }
+                        ) {
+                            Text("بستن", color = p.accentGold, fontWeight = FontWeight.ExtraBold, fontSize = 11.5.sp)
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
