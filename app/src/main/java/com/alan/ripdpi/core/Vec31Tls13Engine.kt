@@ -158,7 +158,7 @@ object Vec31Tls13Engine {
             val tx = x2; x2 = x3; x3 = tx
             val tz = z2; z2 = z3; z3 = tz
         }
-        val res = x2.multiply(z2.modInverse(P_25519)).mod(P_25519)
+        val res = x2.multiply(z2.modPow(P_25519.subtract(BigInteger.valueOf(2)), P_25519)).mod(P_25519) // ALAN_V301:x25519_modpow
         return encodeLittleEndian(res)
     }
 
@@ -503,9 +503,10 @@ object Vec31Tls13Engine {
         val hashLen: Int,
         var trafficSecret: ByteArray
     ) {
-        private var keySpec: SecretKeySpec = SecretKeySpec(ByteArray(16), "AES")
+        private var keySpec: SecretKeySpec = SecretKeySpec(ByteArray(16), "AES") // ALAN_V301:cached_cipher
         private var iv: ByteArray = ByteArray(12)
         private var seq: Long = 0L
+        private val cipherInst: Cipher = Cipher.getInstance(if (cipherSuite == 0x1303) "ChaCha20-Poly1305" else "AES/GCM/NoPadding")
 
         init {
             deriveKeys()
@@ -536,17 +537,13 @@ object Vec31Tls13Engine {
                 (ctLen and 0xFF).toByte()
             )
             val nonce = xorIvSeq(iv, seq++)
-            val cipher = if (cipherSuite == 0x1303) {
-                Cipher.getInstance("ChaCha20-Poly1305").apply {
-                    init(Cipher.ENCRYPT_MODE, keySpec, IvParameterSpec(nonce))
-                }
+            if (cipherSuite == 0x1303) { // ALAN_V301:enc_cached_cipher
+                cipherInst.init(Cipher.ENCRYPT_MODE, keySpec, IvParameterSpec(nonce))
             } else {
-                Cipher.getInstance("AES/GCM/NoPadding").apply {
-                    init(Cipher.ENCRYPT_MODE, keySpec, GCMParameterSpec(128, nonce))
-                }
+                cipherInst.init(Cipher.ENCRYPT_MODE, keySpec, GCMParameterSpec(128, nonce))
             }
-            cipher.updateAAD(hdr5)
-            val ct = cipher.doFinal(inner)
+            cipherInst.updateAAD(hdr5)
+            val ct = cipherInst.doFinal(inner)
             val wire = ByteArray(5 + ct.size)
             System.arraycopy(hdr5, 0, wire, 0, 5)
             System.arraycopy(ct, 0, wire, 5, ct.size)
@@ -555,17 +552,13 @@ object Vec31Tls13Engine {
 
         fun decryptRecord(hdr5: ByteArray, payload: ByteArray): Pair<Int, ByteArray> {
             val nonce = xorIvSeq(iv, seq++)
-            val cipher = if (cipherSuite == 0x1303) {
-                Cipher.getInstance("ChaCha20-Poly1305").apply {
-                    init(Cipher.DECRYPT_MODE, keySpec, IvParameterSpec(nonce))
-                }
+            if (cipherSuite == 0x1303) { // ALAN_V301:dec_cached_cipher
+                cipherInst.init(Cipher.DECRYPT_MODE, keySpec, IvParameterSpec(nonce))
             } else {
-                Cipher.getInstance("AES/GCM/NoPadding").apply {
-                    init(Cipher.DECRYPT_MODE, keySpec, GCMParameterSpec(128, nonce))
-                }
+                cipherInst.init(Cipher.DECRYPT_MODE, keySpec, GCMParameterSpec(128, nonce))
             }
-            cipher.updateAAD(hdr5)
-            val pt = cipher.doFinal(payload)
+            cipherInst.updateAAD(hdr5)
+            val pt = cipherInst.doFinal(payload)
             var idx = pt.size - 1
             while (idx >= 0 && pt[idx].toInt() == 0) idx--
             if (idx < 0) throw IOException("TLS13_EMPTY_INNER")

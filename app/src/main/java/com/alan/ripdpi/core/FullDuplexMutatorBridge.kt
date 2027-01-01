@@ -226,6 +226,7 @@ class FullDuplexMutatorBridge(
         return when {
             t is SocketTimeoutException || msg.contains("timed out") || msg.contains("timeout") -> "TIMEOUT"
             msg.contains("reset") || msg.contains("econnreset") || msg.contains("broken pipe") -> "RST"
+            msg.contains("dpi_inject") -> "DPI_HTTP_INJECT" // ALAN_V301:classify_dpi_inject
             t is java.io.EOFException -> "EOF_RST"
             else -> t.javaClass.simpleName
         }
@@ -890,11 +891,16 @@ class FullDuplexMutatorBridge(
                         return@execute
                     }
                     // ALAN_V290_P2:reject_tls_alert_on_race
-                    if ((replyBuf[0].toInt() and 0xFF) == 0x15) {
+                    val firstRecType = replyBuf[0].toInt() and 0xFF // ALAN_V301:reject_http_inject_race
+                    if (firstRecType == 0x15) {
                         val alertLevel = if (rLen >= 6) (replyBuf[5].toInt() and 0xFF) else -1
                         val alertDesc = if (rLen >= 7) (replyBuf[6].toInt() and 0xFF) else -1
                         onLog?.invoke("[TLS-Alert] ${cand.vector.vectorId} rejected by server (level=$alertLevel, desc=$alertDesc) @ ${cand.address.hostAddress}")
                         markPathDead(cand.pathKey, "TLS_ALERT_$alertDesc")
+                        return@execute
+                    }
+                    if (firstRecType != 0x16 && firstRecType != 0x14) {
+                        markPathDead(cand.pathKey, "DPI_INJECT_0x${firstRecType.toString(16)}")
                         return@execute
                     }
                     opened.soTimeout = 0
@@ -1400,12 +1406,14 @@ class FullDuplexMutatorBridge(
                                 val repBuf = ByteArray(16384)
                                 val rLen = wSock.getInputStream().read(repBuf)
                                 // ALAN_V290_P2:reject_tls_alert_on_warm
-                                val isTlsAlert = rLen > 0 && (repBuf[0].toInt() and 0xFF) == 0x15
+                                val firstB = if (rLen > 0) (repBuf[0].toInt() and 0xFF) else -1 // ALAN_V301:reject_http_inject_warm
+                                val isTlsAlert = firstB == 0x15
+                                val isValidTlsReply = firstB == 0x16 || firstB == 0x14
                                 if (isTlsAlert) {
                                     val desc = if (rLen >= 7) (repBuf[6].toInt() and 0xFF) else -1
                                     onLog?.invoke("[TLS-Alert] WARM ${cfg.vector.vectorId} rejected (desc=$desc) -> falling back to race")
                                 }
-                                if (rLen > 0 && !isTlsAlert) {
+                                if (rLen > 0 && isValidTlsReply) {
                                     wSock.soTimeout = 0
                                     remoteSock = wSock
                                     remotePfd = wPfd
@@ -1754,7 +1762,10 @@ class FullDuplexMutatorBridge(
                     } else {
                         classifyBridgeFailure(t)
                     }
-                    markPathDead(pathKey, reason)
+                    markPathDead(pathKey, reason) // ALAN_V301:log_vec31_fail
+                    if (verboseSessionLogs || sid <= 2) {
+                        onLog?.invoke("[S#%04d] VEC31-FAIL %s:%d | %s: %s (%s)".format(sid, targetAddr.hostAddress, effectivePort, cfg.vector.vectorId, reason, t.message ?: t.javaClass.simpleName))
+                    }
                     try { candidateSock?.close() } catch (_: Throwable) {}
                 }
             }

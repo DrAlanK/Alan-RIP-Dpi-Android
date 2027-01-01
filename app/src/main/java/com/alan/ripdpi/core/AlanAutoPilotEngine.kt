@@ -369,7 +369,7 @@ class AlanAutoPilotEngine private constructor(context: Context) : AlanEngineCont
         startSelfHealingWatchdog()
         startMemoryLeakGuard()
         triggerInstantGeoLocationProbes(_profiles.value.filter { it.countryCode == "UN" }, allowMicroTunnelForCdn = false)
-        scope.launch { delay(250L); appendLog("[Alan-RIP-Dpi v3.0.0] Core Ready (${xrayCoreManager.getXrayVersion()})") }
+        scope.launch { delay(250L); appendLog("[Alan-RIP-Dpi v3.0.1] Core Ready (${xrayCoreManager.getXrayVersion()})") }
     }
 
     fun bindVpnPermissionRequester(requester: ((() -> Unit) -> Unit)?) {
@@ -1757,7 +1757,7 @@ class AlanAutoPilotEngine private constructor(context: Context) : AlanEngineCont
                         return@withLock
                     }
 
-                    val vectors = VectorCatalog.VECTOR_REGISTRY.filter { it.vectorId != "VEC-00" } +
+                    val vectors = VectorCatalog.VECTOR_REGISTRY.filter { it.vectorId != "VEC-00" && it.family != "TLS13_PAD" } + // ALAN_V301:autodetect_no_tls13_pad
                         listOfNotNull(VectorCatalog.VECTOR_REGISTRY.firstOrNull { it.vectorId == "VEC-00" })
 
                     val bridge = FullDuplexMutatorBridge(
@@ -2256,7 +2256,7 @@ class AlanAutoPilotEngine private constructor(context: Context) : AlanEngineCont
                                     } else null
                                     if (fmProxy != null) fmProxies.add(fmProxy)
 
-                                    val vec = UriConfigCodec.buildBalancedRacePlan(lane.profile, cfg).first()
+                                    val vec = UriConfigCodec.buildBalancedRacePlan(lane.profile, cfg).let { pl -> if (Vec31Tls13Engine.isVec31VectorId(lane.profile.preferredVectorId)) pl.first() else (pl.firstOrNull { it.family != "TLS13_PAD" } ?: pl.first()) } // ALAN_V301:cleanip_speed_vec_safe
                                     val br = FullDuplexMutatorBridge(
                                         listenPort = lane.bridgePort,
                                         initialRemoteHost = fmProxy?.host ?: hit.ip,
@@ -2996,7 +2996,7 @@ class AlanAutoPilotEngine private constructor(context: Context) : AlanEngineCont
                                     summary = "موج ${wIdx + 1}/${waves.size}: تست همزمان [$waveLabel]..."
                                 )
 
-                                val laneSpecs = waveVecs.map { prof to activeEp }
+                                val laneSpecs = waveVecs.map { v -> prof.copy(preferredVectorId = v.vectorId) to activeEp } // ALAN_V301:lab_wave_vec_pin
                                 val multiSession = try {
                                     UriConfigCodec.compileMultiLaneProbeSession(laneSpecs, cfg)
                                 } catch (_: Throwable) {
@@ -3408,7 +3408,7 @@ class AlanAutoPilotEngine private constructor(context: Context) : AlanEngineCont
                 }
                 updateStageState(5, "ACTIVE", "تست همزمان ${waveVecs.size} متد روی $dispName", waveVecs.first().vectorId)
 
-                val laneSpecs = waveVecs.map { rawNode to ep }
+                val laneSpecs = waveVecs.map { v -> rawNode.copy(preferredVectorId = v.vectorId) to ep } // ALAN_V301:connect_wave_vec_pin
                 val multiSession = try {
                     UriConfigCodec.compileMultiLaneProbeSession(laneSpecs, cfg)
                 } catch (_: Throwable) {
@@ -3729,7 +3729,8 @@ class AlanAutoPilotEngine private constructor(context: Context) : AlanEngineCont
 
         val cfg = _settings.value
         val candidateBatches = shortlist.chunked(6)
-        val roundVecIds = listOf("VEC-31", "VEC-31B", "VEC-31H", "VEC-30", "VEC-29", "VEC-27", "VEC-28", "VEC-24", "VEC-25", "VEC-26", "VEC-21", "VEC-17") // ALAN_V290_P2:hunt_vecs
+        val roundVecIds = listOf("VEC-30", // ALAN_V301:hunt_non_tls13_pad
+             "VEC-29", "VEC-27", "VEC-28", "VEC-24", "VEC-25", "VEC-26", "VEC-21", "VEC-17") // ALAN_V290_P2:hunt_vecs
 
         for ((bIdx, batch) in candidateBatches.withIndex()) {
             if (!isGenValid(gen)) return
@@ -4170,9 +4171,9 @@ class AlanAutoPilotEngine private constructor(context: Context) : AlanEngineCont
                             val bridges = ArrayList<FullDuplexMutatorBridge>(multiSession.lanes.size)
                             xrayCoreManager.probeSilentMode = true
                             try {
-                                for (lane in multiSession.lanes) {
+                                for (lane in multiSession.lanes) { // ALAN_V301:ping_vec_safe
                                     val plan = UriConfigCodec.buildBalancedRacePlan(lane.profile, cfg)
-                                    val vec = plan.first()
+                                    val vec = if (Vec31Tls13Engine.isVec31VectorId(lane.profile.preferredVectorId)) plan.first() else (plan.firstOrNull { it.family != "TLS13_PAD" } ?: plan.first())
                                     val br = FullDuplexMutatorBridge(
                                         listenPort = lane.bridgePort,
                                         initialRemoteHost = lane.remoteHost,
@@ -5649,7 +5650,7 @@ class AlanAutoPilotEngine private constructor(context: Context) : AlanEngineCont
 
         // Always allocate a valid bridgePort so Xray routes through the VpnService-protected FullDuplexMutatorBridge and updates RX/TX counters!
         val session = UriConfigCodec.compileXraySession(
-            profile = safeProfile,
+            profile = safeProfile.copy(preferredVectorId = vector.vectorId), // ALAN_V301:vpn_vec31_pin
             settings = if (isPureRaw) cfgSettings.copy(fragmentEnabled = false) else cfgSettings,
             preferredBridgePort = configuredBridgePort
         )
@@ -6367,9 +6368,11 @@ class AlanAutoPilotEngine private constructor(context: Context) : AlanEngineCont
                     }
                     appendLog("Watchdog healing: rotating vector from $curId...")
                     var healed = false
+                    val curIsVec31 = Vec31Tls13Engine.isVec31VectorId(curId) // ALAN_V301:watchdog_tls13_compat
                     for (candidate in plan) {
                         if (_engineState.value != EngineState.CONNECTED) break
                         if (candidate.vectorId == curId) continue
+                        if (Vec31Tls13Engine.isVec31VectorId(candidate.vectorId) != curIsVec31) continue
                         bridge.updateVector(candidate, cfg.forwardStrideBytes, cfg.strideJitterBytes)
                         bridge.dropActiveConnections()
                         val verify = TunnelStreamVerifier.fastProbe(session.httpPort, 2600L)
@@ -7597,9 +7600,9 @@ class AlanAutoPilotEngine private constructor(context: Context) : AlanEngineCont
                         val usedVectors = ArrayList<String>(multiSession.lanes.size)
                         xrayCoreManager.probeSilentMode = true
                         try {
-                            for (lane in multiSession.lanes) {
+                            for (lane in multiSession.lanes) { // ALAN_V301:cloudspeed_vec_safe
                                 val plan = UriConfigCodec.buildBalancedRacePlan(lane.profile, cfg)
-                                val vec = plan.first()
+                                val vec = if (Vec31Tls13Engine.isVec31VectorId(lane.profile.preferredVectorId)) plan.first() else (plan.firstOrNull { it.family != "TLS13_PAD" } ?: plan.first())
                                 usedVectors.add(vec.vectorId)
                                 val br = FullDuplexMutatorBridge(
                                     listenPort = lane.bridgePort,

@@ -990,11 +990,10 @@ object UriConfigCodec {
             } else {
                 spec.alpn
             }
-            val alpnList = rawAlpn.split(",").map { it.trim() }.filter { it.isNotEmpty() }.ifEmpty {
-                when (spec.network.lowercase(Locale.US)) {
-                    "ws", "httpupgrade" -> listOf("http/1.1")
-                    else -> listOf("h2", "http/1.1")
-                }
+            val alpnList = when (spec.network.lowercase(Locale.US)) { // ALAN_V301:force_ws_alpn_http11
+                "ws", "httpupgrade", "tcp", "raw" -> listOf("http/1.1")
+                "grpc", "xhttp", "splithttp", "h2" -> listOf("h2")
+                else -> rawAlpn.split(",").map { it.trim() }.filter { it.isNotEmpty() }.ifEmpty { listOf("http/1.1") }
             }
             Vec31Tls13Engine.registerBridgeTarget(bridgePort, effSni, alpnList)
         } else if (bridgePort > 0) {
@@ -1650,11 +1649,11 @@ object UriConfigCodec {
             )
 
             compiledLanes.add(
-                MultiLaneItem(
+                MultiLaneItem( // ALAN_V301:lane_bridgeport_exact
                     laneIndex = idx,
                     profile = prof,
                     httpPort = httpPortVal,
-                    bridgePort = bridgePortVal,
+                    bridgePort = single.bridgePort,
                     remoteHost = remoteHostVal,
                     remotePort = remotePortVal
                 )
